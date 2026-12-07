@@ -1,0 +1,76 @@
+-- | GHC @stm@'s @stm061@: an uncaught exception rolls the transaction's writes
+-- back, a 'catchSTM' handler commits its own write, a caught block rolls back
+-- only its own writes, and 'retry' propagates through a handler.
+module Stm061 (stm061Suite) where
+
+import Control.Concurrent.STM
+import Control.Exception (ErrorCall(..), SomeException, try)
+import Support (expectInt)
+import System.Exit (die)
+
+rethrowSome :: SomeException -> STM a
+rethrowSome exception = throwSTM exception
+
+ignoreSome :: SomeException -> STM ()
+ignoreSome _ = pure ()
+
+uncaught :: TVar Int -> STM ()
+uncaught t = do
+  writeTVar t 17
+  throwSTM (ErrorCall "Exn raised in a tx")
+
+rethrown :: TVar Int -> STM ()
+rethrown t = catchSTM (do
+  writeTVar t 42
+  throwSTM (ErrorCall "Exn raised in a tx")) rethrowSome
+
+rollbackInner :: TVar Int -> STM Int
+rollbackInner t = do
+  writeTVar t 0
+  catchSTM (do
+    writeTVar t 1
+    throwSTM (ErrorCall "Exn raised in a tx")) ignoreSome
+  readTVar t
+
+retryThroughHandler :: TVar Int -> STM ()
+retryThroughHandler t = orElse (catchSTM retry rethrowSome) (pure ())
+
+stm061Suite :: IO ()
+stm061Suite = do
+  t <- atomically (newTVar 42)
+  initial <- atomically (readTVar t)
+  expectInt "stm061: initial value" initial 42
+  -- Check that we roll back when an exception leaves an atomic block.
+  uncaughtOutcome <- try (atomically (uncaught t))
+  case uncaughtOutcome of
+    Left (ErrorCall _) -> pure ()
+    Right () -> die "FAIL: stm061: an uncaught exception did not escape"
+  afterUncaught <- atomically (readTVar t)
+  expectInt "stm061: an uncaught exception rolls the write back" afterUncaught 42
+  -- Check that we commit a catchSTM body that does not raise.
+  committed <- try (atomically (catchSTM (writeTVar t 17) rethrowSome))
+  case committed of
+    Left (ErrorCall _) -> die "FAIL: stm061: catchSTM raised without a throw"
+    Right () -> pure ()
+  afterCommitted <- atomically (readTVar t)
+  expectInt "stm061: catchSTM commits a body that does not throw" afterCommitted 17
+  -- Check that we roll back when an exception is caught and rethrown.
+  rethrownOutcome <- try (atomically (rethrown t))
+  case rethrownOutcome of
+    Left (ErrorCall _) -> pure ()
+    Right () -> die "FAIL: stm061: a rethrown exception did not escape"
+  afterRethrown <- atomically (readTVar t)
+  expectInt "stm061: a rethrown exception rolls its write back" afterRethrown 17
+  -- Check that only the catchSTM block is rolled back when it throws into a
+  -- handler later in the same transaction.
+  result <- atomically (rollbackInner t)
+  expectInt "stm061: only the caught block is rolled back" result 0
+  afterInner <- atomically (readTVar t)
+  expectInt "stm061: the surrounding transaction commits" afterInner 0
+  -- Check that retry can propagate through a catchSTM.
+  retried <- try (atomically (retryThroughHandler t))
+  case retried of
+    Left (ErrorCall _) -> die "FAIL: stm061: retry left catchSTM as an exception"
+    Right () -> pure ()
+  afterRetry <- atomically (readTVar t)
+  expectInt "stm061: retry through a handler keeps the value" afterRetry 0

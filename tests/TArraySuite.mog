@@ -1,0 +1,70 @@
+-- | 'Control.Concurrent.STM.TArray': the 'MArray' interface in 'STM' and in
+-- 'IO', and equality.
+module TArraySuite (tArraySuite) where
+
+import Control.Concurrent.STM
+import Data.Array.MArray (MArray(..), readArray, writeArray)
+import Support (assertTrue, expectInt)
+
+tArraySuite :: IO ()
+tArraySuite = do
+  transactional
+  outsideATransaction
+  equality
+
+freshArray :: STM (TArray Int Int)
+freshArray = newArray (1, 3) 0
+
+filledArray :: STM (TArray Int Int)
+filledArray = do
+  cells <- freshArray
+  writeArray cells 2 7
+  writeArray cells 3 8
+  pure cells
+
+transactional :: IO ()
+transactional = do
+  array <- atomically filledArray
+  second <- atomically (readArray array 2)
+  third <- atomically (readArray array 3)
+  untouched <- atomically (readArray array 1)
+  count <- atomically (getNumElements array)
+  expectInt "a TArray keeps what a transaction wrote" second 7
+  expectInt "a TArray indexes the slots it was built with" third 8
+  expectInt "a TArray starts every slot at the initial value" untouched 0
+  expectInt "a TArray counts its slots" count 3
+
+ioArray :: IO (TArray Int Int)
+ioArray = newArray (1, 3) 0
+
+lowerBound :: (Int, Int) -> Int
+lowerBound pair = case pair of
+  (lower, _) -> lower
+
+outsideATransaction :: IO ()
+outsideATransaction = do
+  array <- ioArray
+  writeArray array 1 42
+  firstValue <- readArray array 1
+  bounds <- getBounds array
+  expectInt "an IO write reaches a TArray" firstValue 42
+  expectInt "getBounds is available in IO" (lowerBound bounds) 1
+
+emptyArray :: (Int, Int) -> IO (TArray Int Int)
+emptyArray bnds = atomically (newArray bnds 0)
+
+equality :: IO ()
+equality = do
+  array <- atomically freshArray
+  itself <- atomically (pure (array == array))
+  copy <- atomically freshArray
+  distinct <- atomically (pure (array == copy))
+  narrower <- emptyArray (1, 2)
+  bound <- atomically (pure (array == narrower))
+  empty <- emptyArray (1, 0)
+  otherEmpty <- emptyArray (5, 4)
+  emptyEqual <- atomically (pure (empty == otherEmpty))
+  assertTrue "a TArray equals itself" itself
+  assertTrue "two arrays with equal contents are not the same array" (not distinct)
+  assertTrue "a TArray is not equal to one with other bounds" (not bound)
+  assertTrue "empty TArrays are equal whatever their bounds" emptyEqual

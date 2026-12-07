@@ -1,0 +1,34 @@
+-- | GHC @stm@'s @Issue9@: 'flushTBQueue' restores the queue's capacity, so the
+-- write that fills the queue afterwards does not retry.
+--
+-- See https://github.com/haskell/stm/pull/9, contributed by Mitchell Rosen.
+module Issue9 (issue9Suite) where
+
+import Control.Concurrent.STM
+import Support (expect, expectInt)
+
+writeRange :: TBQueue Int -> Int -> Int -> STM ()
+writeRange queue from to = case from > to of
+  True -> pure ()
+  False -> do
+    writeTBQueue queue from
+    writeRange queue (from + 1) to
+
+issue9Suite :: IO ()
+issue9Suite = do
+  -- New queue with capacity 5.
+  queue <- newTBQueueIO 5
+  -- Fill it up with [1..5].
+  atomically (writeRange queue 1 5)
+  -- Read 1.
+  firstRead <- atomically (readTBQueue queue)
+  expectInt "Issue9: the first element read" firstRead 1
+  -- Flush [2..5].
+  flushed <- atomically (flushTBQueue queue)
+  expect "Issue9: flushTBQueue drains the rest" (show flushed) "[2,3,4,5]"
+  -- The flushed capacity has to be 5 again: fill [1..4], then write the fifth
+  -- element. A queue that lost the flushed slots would retry here.
+  atomically (writeRange queue 1 4)
+  atomically (writeTBQueue queue 5)
+  size <- atomically (lengthTBQueue queue)
+  expect "Issue9: the flushed capacity is restored" (show size) "5"

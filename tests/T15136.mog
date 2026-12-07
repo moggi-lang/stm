@@ -1,0 +1,73 @@
+-- | GHC @stm@'s @T15136@: killing a thread that is parked in a transaction,
+-- racing the write that would wake it, must not hang the killer.
+--
+-- The original takes its round count from the command line and GHC's @all.T@
+-- passes 20 rounds of 1000 threads. This port runs a single round of 100: every
+-- Moggi thread is a host thread, and on PHP a fork also costs a whole
+-- @ext-parallel@ interpreter with the loaded program, so 1000 threads parked at
+-- once need ~22 GB. A hundred leaves 100 kill/wake races, which is enough for a
+-- regression in the kill path to show up, and costs ~2 GB.
+--
+-- The threads are forked, woken and killed by tail-recursive helpers rather
+-- than 'replicateM' and 'forM_': Moggi is strict, so both build a 1000-deep
+-- chain of binds and exhaust a host thread's stack before the last 'forkIO'
+-- returns (measured on the JVM).
+--
+-- The case prints and asserts nothing, as GHC's @all.T@ ignores this test's
+-- output: a kill that does not return fails the case by not finishing.
+module T15136 (t15136Suite) where
+
+import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
+import Control.Concurrent.STM
+import Control.Monad (void)
+import System.IO (IO)
+
+volume :: Int
+volume = 100
+
+-- | Park on a trigger until it is written, or until the thread is killed.
+park :: TVar Bool -> IO ()
+park trigger = void (atomically (do
+  t <- readTVar trigger
+  case t of
+    True -> pure t
+    False -> retry))
+
+-- | Fork a thread for every trigger, answering the reverse creation order.
+spawnThreads :: Int -> [(TVar Bool, ThreadId)] -> IO [(TVar Bool, ThreadId)]
+spawnThreads remaining threads = case remaining of
+  0 -> pure threads
+  _ -> do
+    trigger <- newTVarIO False
+    tid <- forkIO (park trigger)
+    spawnThreads (remaining - 1) ((trigger, tid) : threads)
+
+-- | Wake a thread every microsecond, so a kill races the write that wakes it.
+-- The order does not matter: every thread is either woken or killed.
+wakeThreads :: [(TVar Bool, ThreadId)] -> IO ()
+wakeThreads threads = case threads of
+  [] -> pure ()
+  (trigger, _) : rest -> do
+    threadDelay 1
+    atomically (writeTVar trigger True)
+    wakeThreads rest
+
+killThreads :: [(TVar Bool, ThreadId)] -> IO ()
+killThreads threads = case threads of
+  [] -> pure ()
+  (_, tid) : rest -> do
+    killThread tid
+    killThreads rest
+
+t15136Suite :: IO ()
+t15136Suite = do
+  -- Spawn a massive number of threads, each parked on its own trigger.
+  threads <- spawnThreads volume []
+  -- Let the spawned threads start and park before any of them is killed.
+  threadDelay 30000
+  -- Start waking them, one per microsecond.
+  _ <- forkIO (wakeThreads threads)
+  -- Concurrently kill threads in order to create the race between the trigger
+  -- write and the kill. Adjust the delays if it does not reproduce well.
+  threadDelay 1000
+  killThreads threads

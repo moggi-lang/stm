@@ -1,0 +1,175 @@
+{-# LANGUAGE NoImplicitPrelude #-}
+
+-- | Transactional @MVar@s: synchronising variables that are used from inside
+-- the 'STM' monad rather than from 'IO'.
+--
+-- A 'TMVar' is a box that is either empty or full. Every operation that would
+-- block instead 'Control.Monad.STM.retry's, so a transaction that waits for a
+-- 'TMVar' waits for whichever other variables it touched as well.
+module Control.Concurrent.STM.TMVar
+  ( -- * TMVars
+    TMVar
+  , newTMVar
+  , newEmptyTMVar
+  , newTMVarIO
+  , newEmptyTMVarIO
+  , takeTMVar
+  , putTMVar
+  , readTMVar
+  , writeTMVar
+  , tryReadTMVar
+  , tryReadTMVarIO
+  , swapTMVar
+  , tryTakeTMVar
+  , tryPutTMVar
+  , isEmptyTMVar
+  , isEmptyTMVarIO
+  , mkWeakTMVar
+  ) where
+
+import Control.Monad (Monad(..))
+import Control.Applicative (pure)
+import Control.Concurrent.STM.TVar (TVar, readTVar, readTVarIO, newTVar, newTVarIO, writeTVar)
+import Control.Monad.STM (STM, retry)
+import Data.Bool (Bool(..))
+import Data.Maybe (Maybe(..))
+import Moggi.Internal.Base
+import System.IO (IO)
+import System.Mem.Weak (Weak, mkWeak)
+
+-- | A 'TMVar' is a synchronising variable, used for communication between
+-- concurrent threads: a box that may be empty or full.
+newtype TMVar a = TMVar (TVar (Maybe a))
+  deriving (Eq)
+
+-- | Create a 'TMVar' which contains the supplied value.
+newTMVar :: a -> STM (TMVar a)
+newTMVar value = do
+  variable <- newTVar (Just value)
+  pure (TMVar variable)
+
+-- | @IO@ version of 'newTMVar', for building a top-level 'TMVar' where
+-- 'Control.Monad.STM.atomically' cannot be used.
+newTMVarIO :: a -> IO (TMVar a)
+newTMVarIO value = do
+  variable <- newTVarIO (Just value)
+  pure (TMVar variable)
+
+-- | Create a 'TMVar' which is initially empty.
+newEmptyTMVar :: STM (TMVar a)
+newEmptyTMVar = do
+  variable <- newTVar Nothing
+  pure (TMVar variable)
+
+-- | @IO@ version of 'newEmptyTMVar'.
+newEmptyTMVarIO :: IO (TMVar a)
+newEmptyTMVarIO = do
+  variable <- newTVarIO Nothing
+  pure (TMVar variable)
+
+-- | Return the contents of the 'TMVar', leaving it empty; retry while it is
+-- empty.
+takeTMVar :: TMVar a -> STM a
+takeTMVar box = case box of
+  TMVar variable -> do
+    stored <- readTVar variable
+    case stored of
+      Nothing -> retry
+      Just value -> do
+        writeTVar variable Nothing
+        pure value
+
+-- | A version of 'takeTMVar' that does not retry: 'Nothing' when the box is
+-- empty, and the box is left empty either way.
+tryTakeTMVar :: TMVar a -> STM (Maybe a)
+tryTakeTMVar box = case box of
+  TMVar variable -> do
+    stored <- readTVar variable
+    case stored of
+      Nothing -> pure Nothing
+      Just value -> do
+        writeTVar variable Nothing
+        pure (Just value)
+
+-- | Put a value into the 'TMVar'; retry while it is full.
+putTMVar :: TMVar a -> a -> STM ()
+putTMVar box value = case box of
+  TMVar variable -> do
+    stored <- readTVar variable
+    case stored of
+      Nothing -> writeTVar variable (Just value)
+      Just _ -> retry
+
+-- | A version of 'putTMVar' that does not retry; answers whether the value went
+-- in.
+tryPutTMVar :: TMVar a -> a -> STM Bool
+tryPutTMVar box value = case box of
+  TMVar variable -> do
+    stored <- readTVar variable
+    case stored of
+      Nothing -> do
+        writeTVar variable (Just value)
+        pure True
+      Just _ -> pure False
+
+-- | Read the contents of the 'TMVar' without emptying it; retry while it is
+-- empty.
+readTMVar :: TMVar a -> STM a
+readTMVar box = case box of
+  TMVar variable -> do
+    stored <- readTVar variable
+    case stored of
+      Nothing -> retry
+      Just value -> pure value
+
+-- | A version of 'readTMVar' that does not retry: 'Nothing' when the box is
+-- empty.
+tryReadTMVar :: TMVar a -> STM (Maybe a)
+tryReadTMVar box = case box of
+  TMVar variable -> readTVar variable
+
+-- | A version of 'readTMVar' that does not retry, outside a transaction.
+tryReadTMVarIO :: TMVar a -> IO (Maybe a)
+tryReadTMVarIO box = case box of
+  TMVar variable -> readTVarIO variable
+
+-- | Swap the contents of a 'TMVar' for a new value, answering the old one;
+-- retry while it is empty.
+swapTMVar :: TMVar a -> a -> STM a
+swapTMVar box new = case box of
+  TMVar variable -> do
+    stored <- readTVar variable
+    case stored of
+      Nothing -> retry
+      Just old -> do
+        writeTVar variable (Just new)
+        pure old
+
+-- | Write a new value regardless of whether the box is full.
+writeTMVar :: TMVar a -> a -> STM ()
+writeTMVar box new = case box of
+  TMVar variable -> writeTVar variable (Just new)
+
+-- | Whether the 'TMVar' is empty.
+isEmptyTMVar :: TMVar a -> STM Bool
+isEmptyTMVar box = case box of
+  TMVar variable -> do
+    stored <- readTVar variable
+    case stored of
+      Nothing -> pure True
+      Just _ -> pure False
+
+-- | @IO@ version of 'isEmptyTMVar'.
+isEmptyTMVarIO :: TMVar a -> IO Bool
+isEmptyTMVarIO box = case box of
+  TMVar variable -> do
+    stored <- readTVarIO variable
+    case stored of
+      Nothing -> pure True
+      Just _ -> pure False
+
+-- | Make a 'Weak' pointer to a 'TMVar', with the given finalizer to run when
+-- it is collected. The variable inside the box is the key, as in @stm@.
+mkWeakTMVar :: TMVar a -> IO () -> IO (Weak (TMVar a))
+mkWeakTMVar box finalizer = case box of
+  TMVar variable -> mkWeak variable box (Just finalizer)

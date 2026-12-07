@@ -1,0 +1,77 @@
+-- | 'Control.Concurrent.STM.TMVar': the full box interface, blocking and
+-- non-blocking.
+module TMVarSuite (tmVarSuite) where
+
+import Control.Concurrent.STM
+import Support (expect, expectInt)
+
+tmVarSuite :: IO ()
+tmVarSuite = do
+  putAndTake
+  nonBlocking
+  readingWithoutTaking
+  writingAndSwapping
+  emptiness
+
+putAndTake :: IO ()
+putAndTake = do
+  box <- newEmptyTMVarIO
+  atomically (putTMVar box "hello")
+  value <- atomically (takeTMVar box)
+  expect "putTMVar then takeTMVar" value "hello"
+  empty <- atomically (isEmptyTMVar box)
+  expect "takeTMVar empties the box" (show empty) "True"
+
+nonBlocking :: IO ()
+nonBlocking = do
+  box <- newTMVarIO (1 :: Int)
+  taken <- atomically (tryTakeTMVar box)
+  expect "tryTakeTMVar takes a full box" (show taken) "Just 1"
+  again <- atomically (tryTakeTMVar box)
+  expect "tryTakeTMVar on an empty box" (show again) "Nothing"
+  put <- atomically (tryPutTMVar box 2)
+  expect "tryPutTMVar fills an empty box" (show put) "True"
+  refused <- atomically (tryPutTMVar box 3)
+  expect "tryPutTMVar on a full box" (show refused) "False"
+
+readingWithoutTaking :: IO ()
+readingWithoutTaking = do
+  box <- newTMVarIO (7 :: Int)
+  readValue <- atomically (readTMVar box)
+  expectInt "readTMVar answers the value" readValue 7
+  stillFull <- atomically (isEmptyTMVar box)
+  expect "readTMVar leaves the box full" (show stillFull) "False"
+  peeked <- atomically (tryReadTMVar box)
+  expect "tryReadTMVar answers the value" (show peeked) "Just 7"
+  outside <- tryReadTMVarIO box
+  expect "tryReadTMVarIO answers the value" (show outside) "Just 7"
+  outsideEmpty <- isEmptyTMVarIO box
+  expect "isEmptyTMVarIO answers False" (show outsideEmpty) "False"
+
+writingAndSwapping :: IO ()
+writingAndSwapping = do
+  box <- newEmptyTMVarIO
+  atomically (writeTMVar box (1 :: Int))
+  atomically (writeTMVar box 2)
+  value <- atomically (readTMVar box)
+  expectInt "writeTMVar replaces the contents" value 2
+  old <- atomically (swapTMVar box 3)
+  expectInt "swapTMVar answers the old value" old 2
+  current <- atomically (readTMVar box)
+  expectInt "swapTMVar stores the new value" current 3
+  _ <- mkWeakTMVar box (pure ())
+  usable <- atomically (readTMVar box)
+  expectInt "mkWeakTMVar leaves the box usable" usable 3
+
+takeOrGiveUp :: TMVar Int -> STM Bool
+takeOrGiveUp box = orElse (do
+  _ <- takeTMVar box
+  pure False) (pure True)
+
+emptiness :: IO ()
+emptiness = do
+  full <- newTMVarIO (0 :: Int)
+  value <- atomically (takeTMVar full)
+  expectInt "a full box yields its value" value 0
+  blocked <- atomically (takeOrGiveUp full)
+  expect "taking from an empty box retries" (show blocked) "True"

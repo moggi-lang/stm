@@ -1,0 +1,75 @@
+{-# LANGUAGE NoImplicitPrelude #-}
+
+-- | Transactional semaphores.
+--
+-- A 'TSem' holds a number of units that 'waitTSem' acquires and 'signalTSem'
+-- releases. A 'TSem' is not fair: every thread waiting on one is woken and they
+-- all contend for it again, but it composes with the rest of a transaction,
+-- which is exactly what an 'Control.Concurrent.MVar.MVar' cannot do.
+module Control.Concurrent.STM.TSem
+  ( TSem
+  , newTSem
+  , newTSemIO
+  , waitTSem
+  , signalTSem
+  , signalTSemN
+  ) where
+
+import Control.Monad (Monad(..))
+import Control.Applicative (pure)
+import Control.Concurrent.STM.TVar (TVar, newTVar, newTVarIO, readTVar, writeTVar)
+import Control.Monad.STM (STM, retry)
+import Data.Bool (Bool(..))
+import Data.Eq (Eq(..))
+import Data.Integer (Integer)
+import Data.Num ((+), (-))
+import Data.Ord ((<=))
+import Data.Real (toInteger)
+import Moggi.Internal.Base
+import Numeric.Natural (Natural)
+import System.IO (IO)
+
+-- | A transactional semaphore: a counter of available units.
+newtype TSem = TSem (TVar Integer)
+  deriving (Eq)
+
+-- | Construct a new 'TSem' with the given initial counter value. A positive
+-- value is how many units 'waitTSem' can acquire; a negative one is a debt that
+-- 'signalTSem' has to pay off first.
+newTSem :: Integer -> STM TSem
+newTSem units = do
+  cell <- newTVar units
+  pure (TSem cell)
+
+-- | @IO@ version of 'newTSem', for building a top-level 'TSem'.
+newTSemIO :: Integer -> IO TSem
+newTSemIO units = do
+  cell <- newTVarIO units
+  pure (TSem cell)
+
+-- | Wait on a 'TSem': acquire one unit, retrying while the counter is not
+-- positive.
+waitTSem :: TSem -> STM ()
+waitTSem semaphore = case semaphore of
+  TSem cell -> do
+    units <- readTVar cell
+    case units <= 0 of
+      True -> retry
+      False -> writeTVar cell (units - 1)
+
+-- | Signal a 'TSem': release one unit back to the semaphore.
+signalTSem :: TSem -> STM ()
+signalTSem semaphore = case semaphore of
+  TSem cell -> do
+    units <- readTVar cell
+    writeTVar cell (units + 1)
+
+-- | Release many units at once; @signalTSemN 1 == signalTSem@.
+signalTSemN :: Natural -> TSem -> STM ()
+signalTSemN count semaphore = case count of
+  0 -> pure ()
+  1 -> signalTSem semaphore
+  _ -> case semaphore of
+    TSem cell -> do
+      units <- readTVar cell
+      writeTVar cell (units + toInteger count)

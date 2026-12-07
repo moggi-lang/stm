@@ -1,0 +1,25 @@
+-- | GHC @stm@'s @T16707@: an 'orElse' whose first branch writes and completes
+-- must not hang when another thread commits the same variable.
+module T16707 (t16707Suite) where
+
+import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent.STM
+import Debug.Trace (traceEventIO)
+
+iteration :: IO ()
+iteration = do
+  traceEventIO "(((("
+  x <- newTVarIO False
+  _ <- forkIO (atomically (writeTVar x True))
+  traceEventIO "----"
+  atomically (do
+    _ <- readTVar x
+    orElse (writeTVar x True) (pure ()))
+  threadDelay 100000
+  traceEventIO "))))"
+
+t16707Suite :: IO ()
+t16707Suite = do
+  iteration
+  iteration
+  iteration

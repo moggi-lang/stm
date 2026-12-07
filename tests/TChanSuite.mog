@@ -1,0 +1,103 @@
+-- | 'Control.Concurrent.STM.TChan': FIFO order, peeking, duplicates and
+-- clones, and the write-only broadcast channel.
+module TChanSuite (tChanSuite) where
+
+import Control.Concurrent.STM
+import Control.Exception (ErrorCall, try)
+import Support (expect, expectInt)
+import System.Exit (die)
+
+tChanSuite :: IO ()
+tChanSuite = do
+  fifoOrder
+  peeking
+  duplicates
+  clones
+  broadcast
+  broadcastRead
+  broadcastUnGet
+
+writeOneAndTwo :: TChan Int -> STM ()
+writeOneAndTwo channel = do
+  writeTChan channel 1
+  writeTChan channel 2
+
+fifoOrder :: IO ()
+fifoOrder = do
+  channel <- newTChanIO
+  atomically (writeOneAndTwo channel)
+  firstValue <- atomically (readTChan channel)
+  secondValue <- atomically (readTChan channel)
+  expectInt "a TChan reads in the order written" firstValue 1
+  expectInt "a TChan continues in order" secondValue 2
+
+peeking :: IO ()
+peeking = do
+  channel <- newTChanIO
+  empty <- atomically (tryReadTChan channel)
+  expect "tryReadTChan on an empty channel" (show empty) "Nothing"
+  nothingPeeked <- atomically (tryPeekTChan channel)
+  expect "tryPeekTChan on an empty channel" (show nothingPeeked) "Nothing"
+  atomically (writeTChan channel "a")
+  peeked <- atomically (tryPeekTChan channel)
+  expect "tryPeekTChan leaves the value" (show peeked) "Just \"a\""
+  atomically (unGetTChan channel "b")
+  front <- atomically (tryPeekTChan channel)
+  expect "unGetTChan puts a value in front" (show front) "Just \"b\""
+  isEmpty <- atomically (isEmptyTChan channel)
+  expect "isEmptyTChan" (show isEmpty) "False"
+
+duplicates :: IO ()
+duplicates = do
+  channel <- newTChanIO
+  atomically (writeTChan channel (0 :: Int))
+  duplicate <- atomically (dupTChan channel)
+  expect "a duplicate is not equal to its channel" (show (duplicate == channel)) "False"
+  atomically (writeTChan channel 1)
+  fromDuplicate <- atomically (readTChan duplicate)
+  fromOriginal <- atomically (readTChan channel)
+  expectInt "a duplicate sees what is written after it starts" fromDuplicate 1
+  expectInt "the original still reads from its own position" fromOriginal 0
+
+clones :: IO ()
+clones = do
+  channel <- newTChanIO
+  atomically (writeTChan channel (5 :: Int))
+  clone <- atomically (cloneTChan channel)
+  expect "a clone is not equal to its channel" (show (clone == channel)) "False"
+  fromClone <- atomically (readTChan clone)
+  fromOriginal <- atomically (readTChan channel)
+  expectInt "a clone starts where the original is" fromClone 5
+  expectInt "the original is unaffected by the clone" fromOriginal 5
+
+broadcast :: IO ()
+broadcast = do
+  channel <- newBroadcastTChanIO
+  atomically (writeTChan channel (9 :: Int))
+  listener <- atomically (dupTChan channel)
+  atomically (writeTChan channel 10)
+  heard <- atomically (readTChan listener)
+  expectInt "a duplicate of a broadcast channel reads what is written next" heard 10
+
+broadcastRead :: IO ()
+broadcastRead = do
+  channel <- newBroadcastTChanIO
+  outcome <- (try (atomically (readTChan channel))) :: IO (Either ErrorCall Int)
+  case outcome of
+    Left _ -> pure ()
+    Right value -> die ("FAIL: reading a fresh broadcast channel answered " <> show value)
+
+-- | A broadcast channel's read position is an error, and the strict tail of
+-- 'TCons' forces it. '@stm@ therefore raises in 'unGetTChan' itself, before the
+-- value can be stored; the channel stays unreadable afterwards.
+broadcastUnGet :: IO ()
+broadcastUnGet = do
+  channel <- newBroadcastTChanIO
+  outcome <- (try (atomically (unGetTChan channel (7 :: Int)))) :: IO (Either ErrorCall ())
+  case outcome of
+    Left _ -> pure ()
+    Right () -> die "FAIL: unGetTChan on a broadcast channel did not raise"
+  past <- (try (atomically (readTChan channel))) :: IO (Either ErrorCall Int)
+  case past of
+    Left _ -> pure ()
+    Right value -> die ("FAIL: reading a broadcast channel after unGetTChan answered " <> show value)

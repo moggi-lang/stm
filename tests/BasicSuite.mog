@@ -1,0 +1,1286 @@
+-- | Transactions themselves: read-your-writes, 'orElse' and 'catchSTM'
+-- rollback, 'check', the 'Applicative' instance, and a 'retry' that another
+-- thread wakes.
+--
+-- Every transaction that does more than one thing is a named function with a
+-- signature, which both documents it and pins the monad: a bare @pure@ inside
+-- an anonymous @do@ block leaves the transaction's type open.
+module BasicSuite (basicSuite) where
+
+import Control.Concurrent (ThreadId, forkIO, threadDelay, throwTo)
+import Control.Concurrent.MVar
+  ( MVar
+  , modifyMVar_
+  , newEmptyMVar
+  , newMVar
+  , putMVar
+  , readMVar
+  , takeMVar
+  , tryPutMVar
+  )
+import Control.Concurrent.STM
+import Control.Exception (BlockedIndefinitelyOnSTM(..), ErrorCall(..), SomeException, throwIO, try)
+import Control.Monad.Fix (MonadFix(..))
+import Data.Maybe (Maybe(..))
+import Moggi.Internal.Conc.Sync (unsafeIOToSTM, waiterCount)
+import System.Exit (die)
+import Support (expect, expectInt, pollTVar)
+
+basicSuite :: IO ()
+basicSuite = do
+  readYourWrites
+  orElseRollback
+  catchRollback
+  checkRetries
+  applicative
+  blockedIndefinitely
+  retryWakeup
+  manyReadersAllWake
+  unsafeIoLift
+  unsafeIoRetry
+  unsafeIoThrowEscapes
+  unsafeIoThrowCaught
+  unsafeIoThrowInOrElse
+  readOnlyValidates
+  orElseValidatesLeftReads
+  catchKeepsGuardedReads
+  exceptionDiscardedWhenStale
+  repeatedReadReplays
+  handlerReplayBeforeWrite
+  retriedBranchWriteIsInvisible
+  orElseAbandonedWriteWakes
+  orElseAbandonedWriteWithReadWakes
+  orElseAbandonedWriteRevalidatedAtCommit
+  orElseAbandonedWriteThenRewriteRevalidates
+  handlerRetryWatchesFailedWrite
+  handlerAbandonedWriteRevalidatedAtCommit
+  handlerAbandonedWriteRevalidatedBeforeThrow
+  handlerAbandonedWriteThenRewriteRevalidates
+  unsafeIoReadsCommittedOnly
+  writeOnlyValidates
+  writeOnlyValidatesBeforeThrow
+  writeOnlyRetryWakes
+  monoidInstance
+  mfixFunction
+  mfixInsideTransaction
+  mfixUnusedSelf
+  mfixEagerSelf
+  mfixRetry
+  throwToCancelsBlocked
+  cancelledWaitLeavesNoGate
+  ordinaryWakeLeavesNoGate
+
+increment :: TVar Int -> STM Int
+increment variable = do
+  writeTVar variable 41
+  x <- readTVar variable
+  writeTVar variable (x + 1)
+  readTVar variable
+
+-- | A transaction that retries without having read anything can never be
+-- woken, so 'atomically' reports it instead of blocking for good.
+spinsForever :: STM Int
+spinsForever = retry
+
+blockedIndefinitely :: IO ()
+blockedIndefinitely = do
+  outcome <- try (atomically spinsForever)
+  case outcome of
+    Left BlockedIndefinitelyOnSTM -> pure ()
+    Right value ->
+      die
+        ("FAIL: atomically retry answered "
+          <> show value
+          <> " instead of raising BlockedIndefinitelyOnSTM")
+
+readYourWrites :: IO ()
+readYourWrites = do
+  variable <- newTVarIO (0 :: Int)
+  result <- atomically (increment variable)
+  expectInt "a transaction reads its own writes" result 42
+  committed <- readTVarIO variable
+  expectInt "the transaction commits the latest of its writes" committed 42
+
+abandonWrites :: TVar Int -> STM Int
+abandonWrites variable = do
+  writeTVar variable 99
+  retry
+
+orElseRollback :: IO ()
+orElseRollback = do
+  variable <- newTVarIO (0 :: Int)
+  result <- atomically (orElse (abandonWrites variable) (readTVar variable))
+  expectInt "orElse undoes the retrying branch" result 0
+
+writeThenThrow :: TVar Int -> STM Int
+writeThenThrow variable = do
+  writeTVar variable 7
+  throwSTM (ErrorCall "boom")
+
+ignoreError :: TVar Int -> ErrorCall -> STM Int
+ignoreError variable _ = readTVar variable
+
+catchRollback :: IO ()
+catchRollback = do
+  variable <- newTVarIO (0 :: Int)
+  result <- atomically (catchSTM (writeThenThrow variable) (ignoreError variable))
+  expectInt "catchSTM undoes the failed transaction" result 0
+
+readAfterCheck :: TVar Int -> STM Int
+readAfterCheck variable = do
+  check True
+  readTVar variable
+
+guardedOne :: STM Int
+guardedOne = do
+  check False
+  pure 1
+
+checkRetries :: IO ()
+checkRetries = do
+  variable <- newTVarIO (5 :: Int)
+  value <- atomically (readAfterCheck variable)
+  expectInt "check passes a true condition" value 5
+  fallback <- atomically (orElse guardedOne (pure 2))
+  expectInt "check retries on a false condition" fallback 2
+
+applicative :: IO ()
+applicative = do
+  left <- newTVarIO (3 :: Int)
+  right <- newTVarIO (4 :: Int)
+  total <- atomically ((+) <$> readTVar left <*> readTVar right)
+  expectInt "the Applicative instance reads two variables" total 7
+
+waitUntilPositive :: TVar Int -> STM Int
+waitUntilPositive variable = do
+  value <- readTVar variable
+  case value > 0 of
+    True -> pure value
+    False -> retry
+
+-- | One attempt's worth of effect: the patch is applied when the attempt
+-- reaches the lift, whatever the attempt goes on to answer.
+bumpCounter :: MVar Int -> STM Int
+bumpCounter counter = do
+  _ <- unsafeIOToSTM (modifyMVar_ counter (\n -> pure (n + 1)))
+  pure 1
+
+retryAfterBump :: MVar Int -> STM Int
+retryAfterBump counter = do
+  _ <- bumpCounter counter
+  retry
+
+commitAfterBump :: MVar Int -> STM Int
+commitAfterBump counter = do
+  _ <- bumpCounter counter
+  pure 2
+
+-- | A lifted action runs per attempt, not per commit: the branch that retried
+-- ran one, and the branch that committed ran one, so a single commit cost two
+-- runs. Its answer is the action's result, not the effect's.
+unsafeIoLift :: IO ()
+unsafeIoLift = do
+  counter <- newMVar 0
+  direct <- atomically (unsafeIOToSTM (pure (7 :: Int)))
+  expectInt "unsafeIOToSTM answers the action's result" direct 7
+  chosen <- atomically (orElse (retryAfterBump counter) (commitAfterBump counter))
+  expectInt "unsafeIOToSTM runs in the branch that commits" chosen 2
+  runs <- readMVar counter
+  expectInt "unsafeIOToSTM runs once per attempt" runs 2
+
+-- | The retry path: a transaction blocks in 'retry', another thread writes the
+-- variable it read, and the wake-up re-runs the whole attempt -- including the
+-- lifted action. Two attempts, two runs, so the per-attempt claim holds on the
+-- retry path as well as on the 'orElse' path.
+gateRetrying :: MVar Int -> TVar Int -> STM Int
+gateRetrying counter gate = do
+  _ <- bumpCounter counter
+  value <- readTVar gate
+  case value > 0 of
+    True -> pure value
+    False -> retry
+
+waitForFirstAttempt :: MVar Int -> IO ()
+waitForFirstAttempt counter = do
+  value <- readMVar counter
+  case value >= 1 of
+    True -> pure ()
+    False -> do
+      threadDelay 1000
+      waitForFirstAttempt counter
+
+unsafeIoRetry :: IO ()
+unsafeIoRetry = do
+  counter <- newMVar 0
+  gate <- newTVarIO (0 :: Int)
+  out <- newTVarIO (0 :: Int)
+  _ <-
+    forkIO (do
+      result <- atomically (gateRetrying counter gate)
+      atomically (writeTVar out result))
+  waitForFirstAttempt counter
+  threadDelay 20000
+  atomically (writeTVar gate 7)
+  result <- pollTVar out 100
+  expectInt "unsafeIOToSTM retry path commits after wake" result 7
+  runs <- readMVar counter
+  expectInt "unsafeIOToSTM runs again on the retry attempt" runs 2
+
+blockedAtomically :: TVar Int -> IO (Either SomeException Int)
+blockedAtomically variable = try (atomically (waitUntilPositive variable))
+
+-- | A thread blocked inside 'atomically' is woken and has the exception raised
+-- when another thread 'throwTo's it, instead of waiting for a commit that may
+-- never come.
+throwToCancelsBlocked :: IO ()
+throwToCancelsBlocked = do
+  variable <- newTVarIO (0 :: Int)
+  cancelled <- newTVarIO False
+  started <- newTVarIO False
+  tid <-
+    forkIO (do
+      atomically (writeTVar started True)
+      _ <- blockedAtomically variable
+      atomically (writeTVar cancelled True))
+  waitUntilStarted started
+  threadDelay 20000
+  throwTo tid (ErrorCall "cancelled")
+  fired <- pollBool cancelled 100
+  expect "throwTo wakes a thread blocked in atomically" (show fired) "True"
+
+waitUntilStarted :: TVar Bool -> IO ()
+waitUntilStarted started = do
+  value <- readTVarIO started
+  case value of
+    True -> pure ()
+    False -> do
+      threadDelay 1000
+      waitUntilStarted started
+
+pollBool :: TVar Bool -> Int -> IO Bool
+pollBool variable attempts = do
+  value <- readTVarIO variable
+  case value of
+    True -> pure True
+    False -> case attempts of
+      0 -> pure False
+      _ -> do
+        threadDelay 10000
+        pollBool variable (attempts - 1)
+
+-- | Wait until the variable holds the wanted number of waiters, answering
+-- whether it got there. Bounded, so a registration that never happens fails the
+-- case instead of parking the run.
+waitForWaiters :: TVar Int -> Int -> Int -> IO Bool
+waitForWaiters variable want attempts = do
+  count <- waiterCount variable
+  case count == want of
+    True -> pure True
+    False -> case attempts of
+      0 -> pure False
+      _ -> do
+        threadDelay 1000
+        waitForWaiters variable want (attempts - 1)
+
+-- | A transaction cancelled while parked takes its gate with it: the variable
+-- holds the gate while the thread waits, and the exception path removes it
+-- before raising, so no dead waiter is left for the next commit to walk. The
+-- count is measured before the cancellation too, so a waiting thread is known to
+-- have registered rather than the removal passing on an empty list.
+cancelledWaitLeavesNoGate :: IO ()
+cancelledWaitLeavesNoGate = do
+  variable <- newTVarIO (0 :: Int)
+  done <- newEmptyMVar :: IO (MVar ())
+  tid <-
+    forkIO (do
+      outcome <- (try (atomically (waitUntilPositive variable))) :: IO (Either ErrorCall Int)
+      case outcome of
+        Left _ -> putMVar done ()
+        Right _ -> die "FAIL: a cancelled atomically returned instead of raising")
+  parked <- waitForWaiters variable 1 300
+  expect "a parked transaction publishes its gate" (show parked) "True"
+  throwTo tid (ErrorCall "cancelled")
+  _ <- takeMVar done
+  retained <- waiterCount variable
+  expectInt "a cancelled wait leaves no gate on the variable" retained 0
+
+-- | A retry that reads two variables parks on both, and one commit of one of
+-- them wakes it with the ordinary signal. Only that variable's list is cleared
+-- by the commit, so the gate stays on the other unless the wake takes it back.
+wakeOnOneOfTwo :: TVar Int -> TVar Int -> MVar () -> STM ()
+wakeOnOneOfTwo first second reached = do
+  _ <- readTVar first
+  secondValue <- readTVar second
+  case secondValue == 0 of
+    True -> do
+      _ <- unsafeIOToSTM (tryPutMVar reached ())
+      retry
+    False -> pure ()
+
+-- | An ordinary wake leaves no gate on the variables the waking commit did not
+-- write: the wake takes the gate back off every variable the retry parked on, so
+-- the untouched one does not carry a dead waiter until its next commit. Measured
+-- before the removal: the untouched variable held one waiter after the thread had
+-- committed and exited.
+ordinaryWakeLeavesNoGate :: IO ()
+ordinaryWakeLeavesNoGate = do
+  first <- newTVarIO (0 :: Int)
+  second <- newTVarIO (0 :: Int)
+  reached <- newEmptyMVar :: IO (MVar ())
+  done <- newEmptyMVar :: IO (MVar ())
+  _ <-
+    forkIO (do
+      atomically (wakeOnOneOfTwo first second reached)
+      putMVar done ())
+  _ <- takeMVar reached
+  parked <- waitForWaiters first 1 300
+  expect "a retry parks on the variable it read" (show parked) "True"
+  atomically (writeTVar second 1)
+  _ <- takeMVar done
+  retained <- waiterCount first
+  expectInt "an ordinary wake takes the gate off the variable it did not write" retained 0
+
+-- | A lifted action that throws aborts the transaction: the exception escapes
+-- 'atomically', and the write set is rolled back.
+unsafeIoThrowEscapes :: IO ()
+unsafeIoThrowEscapes = do
+  variable <- newTVarIO (0 :: Int)
+  outcome <-
+    (try (atomically (do
+      _ <- unsafeIOToSTM ((throwIO (ErrorCall "boom")) :: IO Int)
+      writeTVar variable 99
+      pure 1))) :: IO (Either ErrorCall Int)
+  case outcome of
+    Left _ -> pure ()
+    Right _ -> die "FAIL: unsafeIOToSTM throw did not escape atomically"
+  after <- readTVarIO variable
+  expectInt "unsafeIOToSTM throw rolls back writes" after 0
+
+-- | 'catchSTM' handles an exception thrown by a lifted action, and the write
+-- set is still rolled back.
+unsafeIoThrowCaught :: IO ()
+unsafeIoThrowCaught = do
+  variable <- newTVarIO (0 :: Int)
+  let handler =
+        (\_ ->
+          do
+            x <- readTVar variable
+            pure (x + 100)) :: SomeException -> STM Int
+  result <-
+    atomically (catchSTM (do
+      _ <- unsafeIOToSTM ((throwIO (ErrorCall "boom2")) :: IO Int)
+      writeTVar variable 7
+      pure 1) handler)
+  expectInt "catchSTM handles a thrown lifted action" result 100
+  after <- readTVarIO variable
+  expectInt "catchSTM rollback on thrown lifted action" after 0
+
+-- | 'orElse' propagates an exception thrown by a lifted action instead of
+-- falling through to the right branch, and rolls back writes.
+unsafeIoThrowInOrElse :: IO ()
+unsafeIoThrowInOrElse = do
+  variable <- newTVarIO (0 :: Int)
+  outcome <-
+    (try (atomically (orElse (do
+      _ <- unsafeIOToSTM ((throwIO (ErrorCall "boom")) :: IO Int)
+      writeTVar variable 99
+      pure 1) (pure 2)))) :: IO (Either ErrorCall Int)
+  case outcome of
+    Left _ -> pure ()
+    Right value -> die ("FAIL: orElse did not propagate the lifted throw - got " <> show value)
+  after <- readTVarIO variable
+  expectInt "orElse propagates lifted throw without rollback leak" after 0
+
+-- | A read-only attempt still validates: the writer commits between the read
+-- and the transaction's own commit, so the first attempt's answer is stale and
+-- the transaction has to run again.
+readOnlyValidates :: IO ()
+readOnlyValidates = do
+  variable <- newTVarIO (0 :: Int)
+  signal <- newEmptyMVar
+  done <- newEmptyMVar
+  _ <-
+    forkIO (do
+      _ <- takeMVar signal
+      atomically (writeTVar variable 1)
+      putMVar done ())
+  result <-
+    atomically (do
+      value <- readTVar variable
+      case value > 0 of
+        True -> pure 1
+        False -> do
+          _ <-
+            unsafeIOToSTM (do
+              putMVar signal ()
+              takeMVar done)
+          pure 2)
+  expectInt "a read-only transaction validates its reads" result 1
+
+-- | The left branch of an 'orElse' that retries keeps its reads, so the right
+-- branch's answer is validated against them and the transaction re-runs when
+-- the state that made the left branch retry has changed.
+orElseValidatesLeftReads :: IO ()
+orElseValidatesLeftReads = do
+  variable <- newTVarIO (0 :: Int)
+  signal <- newEmptyMVar
+  done <- newEmptyMVar
+  _ <-
+    forkIO (do
+      _ <- takeMVar signal
+      atomically (writeTVar variable 1)
+      putMVar done ())
+  result <-
+    atomically (orElse (do
+      value <- readTVar variable
+      case value > 0 of
+        True -> pure 1
+        False -> do
+          _ <-
+            unsafeIOToSTM (do
+              putMVar signal ()
+              takeMVar done)
+          retry) (pure 2))
+  expectInt "orElse validates the retrying branch's reads" result 1
+
+-- | A caught exception keeps the guarded action's reads, so the handler's
+-- answer is validated against the view that caused the exception.
+catchKeepsGuardedReads :: IO ()
+catchKeepsGuardedReads = do
+  variable <- newTVarIO (0 :: Int)
+  signal <- newEmptyMVar
+  done <- newEmptyMVar
+  _ <-
+    forkIO (do
+      _ <- takeMVar signal
+      atomically (writeTVar variable 1)
+      putMVar done ())
+  let handler = (\_ -> pure 2) :: SomeException -> STM Int
+  result <-
+    atomically (catchSTM (do
+      value <- readTVar variable
+      case value > 0 of
+        True -> pure 1
+        False -> do
+          _ <-
+            unsafeIOToSTM (do
+              putMVar signal ()
+              takeMVar done)
+          throwSTM (ErrorCall "stale view")) handler)
+  expectInt "catchSTM keeps the guarded action's reads" result 1
+
+-- | An escaped exception is validated before it reaches the caller. The
+-- attempt reads a variable, a writer commits while the attempt is parked in a
+-- lifted action, and only then does the attempt throw: the view that decided the
+-- throw is stale, so the exception is discarded and the transaction runs again
+-- and answers from the committed value instead of raising.
+exceptionDiscardedWhenStale :: IO ()
+exceptionDiscardedWhenStale = do
+  variable <- newTVarIO (0 :: Int)
+  signal <- newEmptyMVar
+  done <- newEmptyMVar
+  attempts <- newMVar 0
+  _ <-
+    forkIO (do
+      _ <- takeMVar signal
+      atomically (writeTVar variable 1)
+      putMVar done ())
+  outcome <-
+    (try (atomically (do
+      value <- readTVar variable
+      _ <- unsafeIOToSTM (modifyMVar_ attempts (\n -> pure (n + 1)))
+      case value > 0 of
+        True -> pure value
+        False -> do
+          _ <-
+            unsafeIOToSTM (do
+              putMVar signal ()
+              takeMVar done)
+          throwSTM (ErrorCall "stale view")))) :: IO (Either ErrorCall Int)
+  case outcome of
+    Left _ -> die "FAIL: atomically raised an exception its stale view no longer justified"
+    Right answer -> expectInt "an exception on a stale view is discarded" answer 1
+  runs <- readMVar attempts
+  expectInt "the transaction re-runs after the exception is discarded" runs 2
+
+-- | A variable the attempt has already read answers the value it first saw,
+-- even when another thread commits a new one in between: an attempt reads one
+-- value per variable, and the commit validates that value, so the stale
+-- attempt re-runs instead of mixing the two views. GHC's log behaves the same
+-- way. The observations are written with 'tryPutMVar', so the re-run cannot
+-- block on them and cannot overwrite what the first attempt recorded.
+repeatedReadReplays :: IO ()
+repeatedReadReplays = do
+  variable <- newTVarIO (0 :: Int)
+  committed <- newTVarIO False
+  signal <- newEmptyMVar
+  firstRead <- newEmptyMVar
+  secondRead <- newEmptyMVar
+  answered <- newEmptyMVar
+  _ <-
+    forkIO (do
+      _ <- takeMVar signal
+      atomically (do
+        writeTVar variable 1
+        writeTVar committed True))
+  _ <-
+    forkIO (do
+      answer <-
+        atomically (do
+          first <- readTVar variable
+          _ <-
+            unsafeIOToSTM (do
+              _ <- tryPutMVar signal ()
+              waitCommitted committed)
+          second <- readTVar variable
+          _ <-
+            unsafeIOToSTM (do
+              _ <- tryPutMVar firstRead first
+              _ <- tryPutMVar secondRead second
+              pure ())
+          pure (first, second))
+      putMVar answered answer)
+  first <- takeMVar firstRead
+  second <- takeMVar secondRead
+  expectInt "the attempt's first read sees the committed value" first 0
+  expectInt "a repeated read replays the value the attempt first saw" second 0
+  answer <- takeMVar answered
+  case answer of
+    (replayFirst, replaySecond) -> do
+      expectInt "the re-run reads the new value first" replayFirst 1
+      expectInt "the re-run reads the new value again" replaySecond 1
+
+-- | Wait until another transaction has committed a flag.
+waitCommitted :: TVar Bool -> IO ()
+waitCommitted flag = do
+  value <- readTVarIO flag
+  case value of
+    True -> pure ()
+    False -> do
+      threadDelay 1000
+      waitCommitted flag
+
+-- | Wait for the writer's commit, but only on the attempt that read the
+-- variable before it, so the re-run never waits on a signal nobody sends again.
+firstAttemptBarrier :: TVar Int -> MVar () -> MVar () -> STM ()
+firstAttemptBarrier variable signal done = do
+  value <- readTVar variable
+  case value == 0 of
+    True -> do
+      _ <-
+        unsafeIOToSTM (do
+          putMVar signal ()
+          takeMVar done)
+      pure ()
+    False -> pure ()
+
+-- | Read the variable, hand the attempt's view to the writer, and throw once
+-- the writer has committed a new value.
+guardedThrow :: TVar Int -> MVar () -> MVar () -> STM Int
+guardedThrow variable signal done = do
+  _ <- firstAttemptBarrier variable signal done
+  writeTVar variable 99
+  throwSTM (ErrorCall "boom")
+
+-- | The handler's side of the same attempt: read, write, read again.
+replayHandler :: TVar Int -> MVar (Int, Int) -> ErrorCall -> STM Int
+replayHandler variable observed _ = do
+  beforeWrite <- readTVar variable
+  writeTVar variable 5
+  afterWrite <- readTVar variable
+  _ <- unsafeIOToSTM (tryPutMVar observed (beforeWrite, afterWrite))
+  pure afterWrite
+
+-- | The handler of 'catchSTM' continues from the log the guarded action left:
+-- its first read answers what that action saw for the variable, even though a
+-- writer has committed a new value by the time the handler runs, and the
+-- handler's own write is what a later read sees. The commit validates the
+-- replayed read, so the stale attempt re-runs instead of committing the mixed
+-- view, and the guarded write is never applied. GHC's log behaves the same way.
+handlerReplayBeforeWrite :: IO ()
+handlerReplayBeforeWrite = do
+  variable <- newTVarIO (0 :: Int)
+  signal <- newEmptyMVar :: IO (MVar ())
+  done <- newEmptyMVar :: IO (MVar ())
+  observed <- newEmptyMVar :: IO (MVar (Int, Int))
+  answered <- newEmptyMVar :: IO (MVar Int)
+  _ <-
+    forkIO (do
+      _ <- takeMVar signal
+      atomically (writeTVar variable 1)
+      putMVar done ())
+  _ <-
+    forkIO (do
+      answer <-
+        atomically (catchSTM (guardedThrow variable signal done) (replayHandler variable observed))
+      putMVar answered answer)
+  firstSeen <- takeMVar observed
+  answer <- takeMVar answered
+  committed <- readTVarIO variable
+  case firstSeen of
+    (beforeWrite, afterWrite) -> do
+      expectInt "the handler replays the value the guarded action read" beforeWrite 0
+      expectInt "the handler reads its own write after it" afterWrite 5
+  expectInt "the transaction re-runs and commits the handler's answer" answer 5
+  expectInt "the guarded write is not committed" committed 5
+
+-- | A branch that writes the variable and reads its own write before retrying.
+abandonWrite :: TVar Int -> MVar Int -> STM Int
+abandonWrite variable written = do
+  writeTVar variable 99
+  own <- readTVar variable
+  _ <- unsafeIOToSTM (tryPutMVar written own)
+  retry
+
+-- | A branch of 'orElse' that wrote a variable and then retried leaves nothing
+-- behind: the right branch reads the committed value, not the branch's write,
+-- and a read after the 'orElse' sees the committed value too. The branch itself
+-- did read its own write before its 'retry', so the write was really there.
+retriedBranchWriteIsInvisible :: IO ()
+retriedBranchWriteIsInvisible = do
+  variable <- newTVarIO (3 :: Int)
+  written <- newEmptyMVar :: IO (MVar Int)
+  right <- atomically (orElse (abandonWrite variable written) (readTVar variable))
+  own <- takeMVar written
+  expectInt "the retrying branch reads its own write" own 99
+  expectInt "the right branch reads the committed value" right 3
+  after <-
+    atomically (do
+      orElse (do
+        writeTVar variable 99
+        retry) (pure ())
+      readTVar variable)
+  expectInt "a read after the orElse sees the committed value" after 3
+  committed <- readTVarIO variable
+  expectInt "the retried write is never committed" committed 3
+
+-- | 'readTVarIO' in a lifted action takes its snapshot from the committed cell,
+-- so a write the attempt has collected is not visible: not the attempt's own
+-- pending write and not one a retrying branch made.
+unsafeIoReadsCommittedOnly :: IO ()
+unsafeIoReadsCommittedOnly = do
+  variable <- newTVarIO (0 :: Int)
+  pending <- newEmptyMVar :: IO (MVar Int)
+  _ <-
+    atomically (do
+      writeTVar variable 5
+      lifted <- unsafeIOToSTM (readTVarIO variable)
+      _ <- unsafeIOToSTM (tryPutMVar pending lifted)
+      pure ())
+  seen <- takeMVar pending
+  committed <- readTVarIO variable
+  expectInt "readTVarIO in unsafeIOToSTM ignores the attempt's own write" seen 0
+  expectInt "the pending write is committed when the attempt ends" committed 5
+  other <- newTVarIO (8 :: Int)
+  retried <- newEmptyMVar :: IO (MVar Int)
+  _ <-
+    atomically (do
+      orElse (do
+        writeTVar other 99
+        retry) (pure ())
+      lifted <- unsafeIOToSTM (readTVarIO other)
+      _ <- unsafeIOToSTM (tryPutMVar retried lifted)
+      pure ())
+  fromRetried <- takeMVar retried
+  expectInt "readTVarIO in unsafeIOToSTM ignores a retried branch's write" fromRetried 8
+
+-- | Count the attempt, and wait for the writer's commit on the first one only,
+-- so a re-run never waits for a signal nobody sends again.
+firstAttemptBump :: MVar Int -> MVar () -> MVar () -> IO ()
+firstAttemptBump attempts signal done = do
+  count <- takeMVar attempts
+  putMVar attempts (count + 1)
+  case count of
+    0 -> do
+      putMVar signal ()
+      takeMVar done
+    _ -> pure ()
+
+-- | A transaction that writes a variable without reading it records the version
+-- it wrote against, and the commit validates it: another thread commits the
+-- variable between the write and the commit, so the first attempt re-runs
+-- instead of applying its write over a state it never saw, and the re-run
+-- commits. GHC's trec validates the write entry the same way.
+writeOnlyValidates :: IO ()
+writeOnlyValidates = do
+  variable <- newTVarIO (0 :: Int)
+  attempts <- newMVar 0
+  signal <- newEmptyMVar :: IO (MVar ())
+  done <- newEmptyMVar :: IO (MVar ())
+  _ <-
+    forkIO (do
+      _ <- takeMVar signal
+      atomically (writeTVar variable 1)
+      putMVar done ())
+  _ <-
+    atomically (do
+      writeTVar variable 5
+      _ <- unsafeIOToSTM (firstAttemptBump attempts signal done)
+      pure ())
+  runs <- readMVar attempts
+  committed <- readTVarIO variable
+  expectInt "a write-only attempt that lost the race re-runs" runs 2
+  expectInt "the re-run commits the write" committed 5
+
+-- | The same write-only attempt on the exception path: the stale write entry
+-- makes the validation before the raise fail, so the exception is discarded, the
+-- transaction runs again, and only the re-run's exception reaches the caller.
+-- The write itself is never applied.
+writeOnlyValidatesBeforeThrow :: IO ()
+writeOnlyValidatesBeforeThrow = do
+  variable <- newTVarIO (0 :: Int)
+  attempts <- newMVar 0
+  signal <- newEmptyMVar :: IO (MVar ())
+  done <- newEmptyMVar :: IO (MVar ())
+  _ <-
+    forkIO (do
+      _ <- takeMVar signal
+      atomically (writeTVar variable 1)
+      putMVar done ())
+  outcome <-
+    (try (atomically (do
+      writeTVar variable 5
+      _ <- unsafeIOToSTM (firstAttemptBump attempts signal done)
+      throwSTM (ErrorCall "boom")))) :: IO (Either ErrorCall Int)
+  runs <- readMVar attempts
+  case outcome of
+    Left _ -> pure ()
+    Right value -> die ("FAIL: a stale write-only attempt raised nothing - got " <> show value)
+  expectInt "a stale write makes the exception path re-run" runs 2
+  committed <- readTVarIO variable
+  expectInt "the discarded attempt's write is not applied" committed 1
+
+-- | Count the attempt, then let the caller know on the first one only: the
+-- caller's commit lands after the write is recorded, so the retry cannot be
+-- saved by a commit that raced the write.
+countAttempt :: MVar Int -> IO Int
+countAttempt attempts = do
+  count <- takeMVar attempts
+  let next = count + 1
+  putMVar attempts next
+  pure next
+
+signalAttempt :: Int -> MVar () -> IO ()
+signalAttempt count reached = case count == 1 of
+  True -> putMVar reached ()
+  False -> pure ()
+
+-- | Write the variable and then retry without reading any variable, so only the
+-- write entry can park the attempt.
+writeThenRetry :: TVar Int -> MVar Int -> MVar () -> STM ()
+writeThenRetry variable attempts reached = do
+  writeTVar variable 1
+  count <- unsafeIOToSTM (countAttempt attempts)
+  _ <- unsafeIOToSTM (signalAttempt count reached)
+  case count == 1 of
+    True -> retry
+    False -> pure ()
+
+-- | A transaction that writes a variable and then retries has read nothing, but
+-- GHC parks it on the version its write was recorded against: a commit of that
+-- variable wakes the attempt, so it re-runs instead of being reported blocked
+-- indefinitely. The re-run's write is the one that commits.
+writeOnlyRetryWakes :: IO ()
+writeOnlyRetryWakes = do
+  variable <- newTVarIO (0 :: Int)
+  attempts <- newMVar 0
+  reached <- newEmptyMVar :: IO (MVar ())
+  tid <-
+    forkIO (do
+      outcome <-
+        (try (atomically (writeThenRetry variable attempts reached))) :: IO (Either BlockedIndefinitelyOnSTM ())
+      case outcome of
+        Left _ -> pure ()
+        Right () -> pure ())
+  _ <- takeMVar reached
+  threadDelay 300000
+  atomically (writeTVar variable 5)
+  threadDelay 300000
+  runs <- readMVar attempts
+  stopReaders (tid : [])
+  expectInt "a write-only retry wakes when the variable it wrote commits" runs 2
+  committed <- readTVarIO variable
+  expectInt "the woken write-only attempt commits its write" committed 1
+
+-- | The 'Semigroup' and 'Monoid' instances combine the results of the actions.
+monoidInstance :: IO ()
+monoidInstance = do
+  combined <- atomically (pure "a" <> pure "b")
+  expect "Semigroup STM combines the results" combined "ab"
+  emptyResult <- atomically (mempty :: STM String)
+  expect "Monoid STM has the empty result" emptyResult ""
+
+-- | A recursive function built by 'mfix': the body returns the function while
+-- the recursion goes through the self-reference, which is published when the
+-- body returns. Calling the function after 'atomically' walks the knot.
+countdown :: STM (Int -> Int)
+countdown = mfix (\rec ->
+  pure (\n ->
+    case n == 0 of
+      True -> 0
+      False -> n + rec (n - 1)))
+
+mfixFunction :: IO ()
+mfixFunction = do
+  countdownFunction <- atomically countdown
+  expectInt "mfix ties a recursive function" 6 (countdownFunction 3)
+
+-- | The self-reference is published when the 'mfix' action answers, so the rest
+-- of the same transaction can already call the recursive function.
+recursiveAmount :: STM Int
+recursiveAmount = do
+  countdownFunction <-
+    mfix (\rec ->
+      pure (\n ->
+        case n == 0 of
+          True -> 42
+          False -> rec (n - 1)))
+  pure (countdownFunction 5)
+
+mfixInsideTransaction :: IO ()
+mfixInsideTransaction = do
+  result <- atomically recursiveAmount
+  expectInt "mfix is published before the rest of its transaction" 42 result
+
+-- | A body that never demands the self-reference may ignore it.
+unusedSelf :: STM Int
+unusedSelf = mfix (\_ -> pure 7)
+
+mfixUnusedSelf :: IO ()
+mfixUnusedSelf = do
+  result <- atomically unusedSelf
+  expectInt "mfix admits a body that ignores its self-reference" 7 result
+
+-- | Demanding the self-reference while the body is still running is the knot
+-- the strict runtime cannot tie; the guarded cell raises instead of answering a
+-- placeholder. The body applies it to force it, which is the shape a recursive
+-- function uses.
+eagerSelf :: STM (Int -> Int)
+eagerSelf = mfix (\rec ->
+  case rec 1 == 0 of
+    True -> pure (\n -> n)
+    False -> pure (\n -> n))
+
+mfixEagerSelf :: IO ()
+mfixEagerSelf = do
+  outcome <- try (atomically eagerSelf)
+  case outcome of
+    Left (ErrorCall message) ->
+      expect "mfix reports an early demand" message
+        "the recursive value is demanded while it is being defined"
+    Right _ -> die "FAIL: mfix answered instead of raising ErrorCall"
+
+-- | A body that retries runs again from the start, with a fresh cell: the
+-- self-reference of the abandoned attempt is never published or reused.
+waitingMfix :: TVar Int -> STM Int
+waitingMfix gate = mfix (\_ ->
+  do
+    open <- readTVar gate
+    case open == 0 of
+      True -> retry
+      False -> pure 9)
+
+mfixRetry :: IO ()
+mfixRetry = do
+  gate <- newTVarIO (0 :: Int)
+  _ <- forkIO (atomically (writeTVar gate 1))
+  result <- atomically (waitingMfix gate)
+  expectInt "a retried mfix attempt starts over" 9 result
+
+retryWakeup :: IO ()
+retryWakeup = do
+  variable <- newTVarIO (0 :: Int)
+  out <- newTVarIO (0 :: Int)
+  _ <-
+    forkIO (do
+      value <- atomically (waitUntilPositive variable)
+      atomically (writeTVar out value))
+  threadDelay 20000
+  atomically (writeTVar variable 7)
+  result <- pollTVar out 100
+  expectInt "retry wakes when another thread writes" result 7
+
+waitsForNonZero :: TVar Int -> STM ()
+waitsForNonZero variable = do
+  value <- readTVar variable
+  case value == 0 of
+    True -> retry
+    False -> pure ()
+
+spawnReaders :: Int -> TVar Int -> MVar Int -> [ThreadId] -> IO [ThreadId]
+spawnReaders n variable woken acc = case n > 0 of
+  True -> do
+    tid <-
+      forkIO (do
+        atomically (waitsForNonZero variable)
+        bumpMVar woken)
+    spawnReaders (n - 1) variable woken (tid : acc)
+  False -> pure acc
+
+bumpMVar :: MVar Int -> IO ()
+bumpMVar counter = do
+  n <- takeMVar counter
+  putMVar counter (n + 1)
+
+waitForCount :: MVar Int -> Int -> Int -> IO Int
+waitForCount counter want attempts = do
+  n <- readMVar counter
+  case n == want of
+    True -> pure n
+    False -> case attempts of
+      0 -> pure n
+      _ -> do
+        threadDelay 10000
+        waitForCount counter want (attempts - 1)
+
+-- | Stop whatever is still parked, so a lost waiter fails the count below
+-- instead of leaving a thread parked and the run unable to finish.
+stopReaders :: [ThreadId] -> IO ()
+stopReaders tids = case tids of
+  [] -> pure ()
+  tid : rest -> do
+    outcome <- (try (throwTo tid (ErrorCall "stalled reader"))) :: IO (Either ErrorCall ())
+    case outcome of
+      Left _ -> pure ()
+      Right () -> pure ()
+    stopReaders rest
+
+-- | Every reader parked on one variable wakes from one commit. Registration
+-- keeps the waiters newest first and the commit reverses that list, so a long
+-- waiter list loses none of them: all of them wake and see the committed value.
+manyReadersAllWake :: IO ()
+manyReadersAllWake = do
+  variable <- newTVarIO (0 :: Int)
+  woken <- newMVar 0
+  tids <- spawnReaders 24 variable woken []
+  threadDelay 300000
+  atomically (writeTVar variable 1)
+  landed <- waitForCount woken 24 200
+  stopReaders tids
+  committed <- readTVarIO variable
+  expectInt "every reader parked on one variable wakes" landed 24
+  expectInt "the readers that woke see the committed value" committed 1
+
+-- | A branch that writes the variable and then retries without reading it.
+abandonedWrite :: TVar Int -> STM ()
+abandonedWrite variable = do
+  writeTVar variable 1
+  retry
+
+-- | The first attempt runs the both-branches-retry 'orElse'; every later attempt
+-- completes, so the attempt a wake produced can be counted and the thread can
+-- finish.
+orElseAbandonedWriteFirst :: TVar Int -> MVar Int -> MVar () -> STM ()
+orElseAbandonedWriteFirst variable attempts reached = do
+  count <- unsafeIOToSTM (countAttempt attempts)
+  _ <- unsafeIOToSTM (signalAttempt count reached)
+  case count == 1 of
+    True -> orElse (abandonedWrite variable) retry
+    False -> pure ()
+
+-- | Both branches of 'orElse' retry and the left one only wrote the variable, so
+-- the attempt read nothing at all. GHC's trec keeps the entry the aborted branch
+-- left behind, so the transaction parks on that variable and a commit of it
+-- wakes the attempt instead of the transaction being reported blocked
+-- indefinitely.
+orElseAbandonedWriteWakes :: IO ()
+orElseAbandonedWriteWakes = do
+  variable <- newTVarIO (0 :: Int)
+  attempts <- newMVar 0
+  reached <- newEmptyMVar :: IO (MVar ())
+  tid <-
+    forkIO (do
+      outcome <-
+        (try (atomically (orElseAbandonedWriteFirst variable attempts reached))) :: IO (Either BlockedIndefinitelyOnSTM ())
+      case outcome of
+        Left _ -> pure ()
+        Right () -> pure ())
+  _ <- takeMVar reached
+  threadDelay 300000
+  atomically (writeTVar variable 5)
+  threadDelay 300000
+  runs <- readMVar attempts
+  stopReaders (tid : [])
+  expectInt "a commit of the variable a retried branch wrote wakes the transaction" runs 2
+  committed <- readTVarIO variable
+  expectInt "the abandoned write is never applied" committed 5
+
+writeAndWait :: TVar Int -> TVar Int -> STM ()
+writeAndWait written readVar = do
+  writeTVar written 1
+  _ <- readTVar readVar
+  retry
+
+orElseAbandonedWriteReadFirst :: TVar Int -> TVar Int -> MVar Int -> MVar () -> STM ()
+orElseAbandonedWriteReadFirst written readVar attempts reached = do
+  count <- unsafeIOToSTM (countAttempt attempts)
+  _ <- unsafeIOToSTM (signalAttempt count reached)
+  case count == 1 of
+    True -> orElse (writeAndWait written readVar) retry
+    False -> pure ()
+
+-- | The left branch writes one variable, reads another and retries, and the
+-- right branch retries too: the wait set holds the read that was kept and the
+-- write that was abandoned, so committing the variable the branch only wrote
+-- wakes the attempt.
+orElseAbandonedWriteWithReadWakes :: IO ()
+orElseAbandonedWriteWithReadWakes = do
+  written <- newTVarIO (0 :: Int)
+  readVar <- newTVarIO (0 :: Int)
+  attempts <- newMVar 0
+  reached <- newEmptyMVar :: IO (MVar ())
+  tid <-
+    forkIO (do
+      outcome <-
+        (try (atomically (orElseAbandonedWriteReadFirst written readVar attempts reached))) :: IO (Either BlockedIndefinitelyOnSTM ())
+      case outcome of
+        Left _ -> pure ()
+        Right () -> pure ())
+  _ <- takeMVar reached
+  threadDelay 300000
+  atomically (writeTVar written 5)
+  threadDelay 300000
+  runs <- readMVar attempts
+  stopReaders (tid : [])
+  expectInt "a commit of a variable a retried branch only wrote wakes the attempt" runs 2
+  committed <- readTVarIO written
+  expectInt "the abandoned write is never applied here either" committed 5
+
+-- | The first attempt runs the 'orElse' whose left branch writes the variable
+-- and then waits in a lifted action until the caller has committed it; every
+-- later attempt completes, so the attempt the discarded commit produced can be
+-- counted.
+orElseAbandonedWriteCommitFirst :: TVar Int -> MVar Int -> MVar () -> MVar () -> STM ()
+orElseAbandonedWriteCommitFirst variable attempts reached released = do
+  count <- unsafeIOToSTM (countAttempt attempts)
+  case count == 1 of
+    True -> orElse (do
+      writeTVar variable 1
+      _ <- unsafeIOToSTM (signalAttempt count reached)
+      _ <- unsafeIOToSTM (takeMVar released)
+      retry) (pure ())
+    False -> pure ()
+
+-- | An attempt that commits still validates the write a retried 'orElse' branch
+-- left behind: GHC's trec keeps that entry, so a commit of the variable after
+-- the branch wrote it makes the attempt re-run instead of committing an answer
+-- it decided from the older state. The abandoned write is still never applied.
+orElseAbandonedWriteRevalidatedAtCommit :: IO ()
+orElseAbandonedWriteRevalidatedAtCommit = do
+  variable <- newTVarIO (0 :: Int)
+  attempts <- newMVar 0
+  reached <- newEmptyMVar :: IO (MVar ())
+  released <- newEmptyMVar :: IO (MVar ())
+  done <- newEmptyMVar :: IO (MVar ())
+  _ <-
+    forkIO (do
+      atomically (orElseAbandonedWriteCommitFirst variable attempts reached released)
+      putMVar done ())
+  _ <- takeMVar reached
+  atomically (writeTVar variable 5)
+  putMVar released ()
+  _ <- takeMVar done
+  runs <- readMVar attempts
+  committed <- readTVarIO variable
+  expectInt "a commit re-validates the write a retried orElse branch abandoned" runs 2
+  expectInt "the re-run leaves the abandoned write unapplied" committed 5
+
+-- | The same abandonment, and then the transaction writes the variable itself.
+-- Only the first attempt waits in a lifted action; every attempt performs both
+-- writes, so the re-run's write is the one that can land.
+orElseAbandonedWriteThenRewriteFirst :: TVar Int -> MVar Int -> MVar () -> MVar () -> STM ()
+orElseAbandonedWriteThenRewriteFirst variable attempts reached released = do
+  count <- unsafeIOToSTM (countAttempt attempts)
+  orElse (do
+    writeTVar variable 1
+    case count == 1 of
+      True -> do
+        _ <- unsafeIOToSTM (signalAttempt count reached)
+        _ <- unsafeIOToSTM (takeMVar released)
+        retry
+      False -> retry) (pure ())
+  writeTVar variable 2
+
+-- | Drive one abandoned-then-written sequence: the transaction abandons a write
+-- to the variable on its first attempt and parks there, the caller commits the
+-- variable and releases it, and the test checks that the commit re-ran the
+-- attempt and that the re-run's write landed. @source@ names the branch whose
+-- write was abandoned, for the failure messages.
+abandonedThenWritten :: String -> (TVar Int -> MVar Int -> MVar () -> MVar () -> STM ()) -> IO ()
+abandonedThenWritten source first = do
+  variable <- newTVarIO (0 :: Int)
+  attempts <- newMVar 0
+  reached <- newEmptyMVar :: IO (MVar ())
+  released <- newEmptyMVar :: IO (MVar ())
+  done <- newEmptyMVar :: IO (MVar ())
+  _ <-
+    forkIO (do
+      atomically (first variable attempts reached released)
+      putMVar done ())
+  _ <- takeMVar reached
+  atomically (writeTVar variable 5)
+  putMVar released ()
+  _ <- takeMVar done
+  runs <- readMVar attempts
+  committed <- readTVarIO variable
+  expectInt ("a later write re-validates the version the " <> source <> " saw") runs 2
+  expectInt "the re-run's own write is the one that lands" committed 2
+
+-- | A transaction that abandons a write to a variable and then writes it itself
+-- still re-runs when another thread committed the variable in between. GHC keeps
+-- the abandoned entry, so the later write is validated against the version the
+-- transaction first saw rather than the committed one; the log here keeps both
+-- entries for that reason, and a commit that moved past either one re-runs the
+-- attempt. Both attempts write, so the re-run's write is what lands.
+orElseAbandonedWriteThenRewriteRevalidates :: IO ()
+orElseAbandonedWriteThenRewriteRevalidates =
+  abandonedThenWritten "abandoned branch" orElseAbandonedWriteThenRewriteFirst
+
+-- | A failed action's write is rolled back, but the entry stays in the log, and
+-- GHC's retry waits on it: the handler's 'retry' parks the transaction on the
+-- variable the failed action wrote, and a commit of it wakes the attempt.
+retryAfterError :: ErrorCall -> STM ()
+retryAfterError _ = retry
+
+handlerRetryWatchesFailedWriteFirst :: TVar Int -> MVar Int -> MVar () -> STM ()
+handlerRetryWatchesFailedWriteFirst variable attempts reached = do
+  count <- unsafeIOToSTM (countAttempt attempts)
+  case count == 1 of
+    True -> catchSTM (do
+      writeTVar variable 1
+      _ <- unsafeIOToSTM (signalAttempt count reached)
+      throwSTM (ErrorCall "boom")) retryAfterError
+    False -> pure ()
+
+-- | The handler retries after an action that only wrote a variable and threw, so
+-- the attempt read nothing at all. The transaction parks on the failed action's
+-- write and a commit of that variable wakes it, instead of the transaction being
+-- reported blocked indefinitely.
+handlerRetryWatchesFailedWrite :: IO ()
+handlerRetryWatchesFailedWrite = do
+  variable <- newTVarIO (0 :: Int)
+  attempts <- newMVar 0
+  reached <- newEmptyMVar :: IO (MVar ())
+  tid <-
+    forkIO (do
+      outcome <-
+        (try (atomically (handlerRetryWatchesFailedWriteFirst variable attempts reached))) :: IO (Either BlockedIndefinitelyOnSTM ())
+      case outcome of
+        Left _ -> pure ()
+        Right () -> pure ())
+  _ <- takeMVar reached
+  threadDelay 300000
+  atomically (writeTVar variable 5)
+  threadDelay 300000
+  runs <- readMVar attempts
+  stopReaders (tid : [])
+  expectInt "a handler retry waits on the failed action's write" runs 2
+  committed <- readTVarIO variable
+  expectInt "the failed action's write is not applied by the wake" committed 5
+
+ignoreErrorReturn :: ErrorCall -> STM ()
+ignoreErrorReturn _ = pure ()
+
+rethrowAfterError :: ErrorCall -> STM ()
+rethrowAfterError _ = throwSTM (ErrorCall "handler")
+
+-- | The first attempt catches an exception from an action that writes the
+-- variable and then waits for the caller's commit; every later attempt completes,
+-- so the attempt a discarded commit produced can be counted.
+handlerAbandonedWriteCommitFirst :: TVar Int -> MVar Int -> MVar () -> MVar () -> STM ()
+handlerAbandonedWriteCommitFirst variable attempts reached released = do
+  count <- unsafeIOToSTM (countAttempt attempts)
+  case count == 1 of
+    True -> catchSTM (do
+      writeTVar variable 1
+      _ <- unsafeIOToSTM (signalAttempt count reached)
+      _ <- unsafeIOToSTM (takeMVar released)
+      throwSTM (ErrorCall "boom")) ignoreErrorReturn
+    False -> pure ()
+
+-- | The handler returns, so the attempt commits and the failed action's write is
+-- discarded -- yet its version is still validated: a commit of the variable
+-- since the failed action wrote it makes the attempt re-run rather than commit
+-- from the older state, as GHC's trec entry does.
+handlerAbandonedWriteRevalidatedAtCommit :: IO ()
+handlerAbandonedWriteRevalidatedAtCommit = do
+  variable <- newTVarIO (0 :: Int)
+  attempts <- newMVar 0
+  reached <- newEmptyMVar :: IO (MVar ())
+  released <- newEmptyMVar :: IO (MVar ())
+  done <- newEmptyMVar :: IO (MVar ())
+  _ <-
+    forkIO (do
+      atomically (handlerAbandonedWriteCommitFirst variable attempts reached released)
+      putMVar done ())
+  _ <- takeMVar reached
+  atomically (writeTVar variable 5)
+  putMVar released ()
+  _ <- takeMVar done
+  runs <- readMVar attempts
+  committed <- readTVarIO variable
+  expectInt "a commit re-validates the write a caught action abandoned" runs 2
+  expectInt "the caught action's write is never applied" committed 5
+
+-- | The same abandoned entry on the exception path: the handler throws instead
+-- of returning, and the stale version discards that exception, so the
+-- transaction re-runs. The attempt that raised can be counted, and the write it
+-- rolled back is never applied.
+handlerAbandonedWriteRethrowFirst :: TVar Int -> MVar Int -> MVar () -> MVar () -> STM ()
+handlerAbandonedWriteRethrowFirst variable attempts reached released = do
+  count <- unsafeIOToSTM (countAttempt attempts)
+  case count == 1 of
+    True -> catchSTM (do
+      writeTVar variable 1
+      _ <- unsafeIOToSTM (signalAttempt count reached)
+      _ <- unsafeIOToSTM (takeMVar released)
+      throwSTM (ErrorCall "boom")) rethrowAfterError
+    False -> throwSTM (ErrorCall "handler")
+
+handlerAbandonedWriteRevalidatedBeforeThrow :: IO ()
+handlerAbandonedWriteRevalidatedBeforeThrow = do
+  variable <- newTVarIO (0 :: Int)
+  attempts <- newMVar 0
+  reached <- newEmptyMVar :: IO (MVar ())
+  released <- newEmptyMVar :: IO (MVar ())
+  _ <-
+    forkIO (do
+      outcome <-
+        (try (atomically (handlerAbandonedWriteRethrowFirst variable attempts reached released))) :: IO (Either ErrorCall ())
+      case outcome of
+        Left _ -> pure ()
+        Right () -> pure ())
+  _ <- takeMVar reached
+  atomically (writeTVar variable 5)
+  putMVar released ()
+  threadDelay 300000
+  runs <- readMVar attempts
+  committed <- readTVarIO variable
+  expectInt "a stale abandoned write makes the exception path re-run" runs 2
+  expectInt "the discarded raise leaves the variable at the committed value" committed 5
+
+-- | The caught action's abandonment, and then the transaction writes the
+-- variable itself. Only the first attempt waits in a lifted action; every attempt
+-- runs the same writes, so the re-run's write is the one that can land.
+handlerAbandonedWriteThenRewriteFirst :: TVar Int -> MVar Int -> MVar () -> MVar () -> STM ()
+handlerAbandonedWriteThenRewriteFirst variable attempts reached released = do
+  count <- unsafeIOToSTM (countAttempt attempts)
+  catchSTM (do
+    writeTVar variable 1
+    case count == 1 of
+      True -> do
+        _ <- unsafeIOToSTM (signalAttempt count reached)
+        _ <- unsafeIOToSTM (takeMVar released)
+        throwSTM (ErrorCall "boom")
+      False -> throwSTM (ErrorCall "boom")) ignoreErrorReturn
+  writeTVar variable 2
+
+-- | The 'catchSTM' half of the abandoned-then-written case: the caught action
+-- writes the variable and throws, the handler returns, and the transaction then
+-- writes the variable itself, after another thread committed it. The entry the
+-- caught action left keeps the version it saw, so the attempt re-runs instead of
+-- committing the later write over a state the caught action has seen move on; GHC
+-- re-runs here too (probed). Both attempts write, so the re-run's write lands.
+handlerAbandonedWriteThenRewriteRevalidates :: IO ()
+handlerAbandonedWriteThenRewriteRevalidates =
+  abandonedThenWritten "caught action" handlerAbandonedWriteThenRewriteFirst

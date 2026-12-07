@@ -1,0 +1,48 @@
+-- | 'Control.Concurrent.STM.TSem': acquiring, releasing and multi-signalling.
+module TSemSuite (tsemSuite) where
+
+import Control.Concurrent.STM (STM, atomically, orElse)
+import Control.Concurrent.STM.TSem
+import Support (expect)
+
+tsemSuite :: IO ()
+tsemSuite = do
+  acquireAndRelease
+  emptySemaphore
+  multiSignal
+
+tryAcquire :: TSem -> STM Bool
+tryAcquire semaphore = orElse (do
+  waitTSem semaphore
+  pure True) (pure False)
+
+acquireAndRelease :: IO ()
+acquireAndRelease = do
+  semaphore <- atomically (newTSem 1)
+  acquired <- atomically (tryAcquire semaphore)
+  expect "waitTSem acquires the only unit" (show acquired) "True"
+  atomically (signalTSem semaphore)
+  recovered <- atomically (tryAcquire semaphore)
+  expect "signalTSem releases a unit again" (show recovered) "True"
+
+emptySemaphore :: IO ()
+emptySemaphore = do
+  semaphore <- newTSemIO 0
+  blocked <- atomically (tryAcquire semaphore)
+  expect "waitTSem retries on an empty semaphore" (show blocked) "False"
+
+acquireThree :: TSem -> STM Bool
+acquireThree semaphore = do
+  waitTSem semaphore
+  waitTSem semaphore
+  waitTSem semaphore
+  pure True
+
+multiSignal :: IO ()
+multiSignal = do
+  semaphore <- atomically (newTSem 0)
+  atomically (signalTSemN 3 semaphore)
+  acquiredAll <- atomically (acquireThree semaphore)
+  expect "signalTSemN releases that many units" (show acquiredAll) "True"
+  ranOut <- atomically (tryAcquire semaphore)
+  expect "the units run out again" (show ranOut) "False"

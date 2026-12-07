@@ -1,0 +1,63 @@
+-- | 'Control.Concurrent.STM.TQueue': FIFO order, peeking, ungetting, flushing
+-- and emptiness.
+module TQueueSuite (tQueueSuite) where
+
+import Control.Concurrent.STM
+import Support (expect, expectInt)
+
+tQueueSuite :: IO ()
+tQueueSuite = do
+  fifoOrder
+  peeking
+  flushing
+  emptiness
+
+writeOneToThree :: TQueue Int -> STM ()
+writeOneToThree queue = do
+  writeTQueue queue 1
+  writeTQueue queue 2
+  writeTQueue queue 3
+
+fifoOrder :: IO ()
+fifoOrder = do
+  queue <- newTQueueIO
+  atomically (writeOneToThree queue)
+  firstValue <- atomically (readTQueue queue)
+  secondValue <- atomically (readTQueue queue)
+  expectInt "a TQueue reads in the order written" firstValue 1
+  expectInt "a TQueue continues in order" secondValue 2
+
+peeking :: IO ()
+peeking = do
+  queue <- newTQueueIO
+  empty <- atomically (tryReadTQueue queue)
+  expect "tryReadTQueue on an empty queue" (show empty) "Nothing"
+  atomically (writeTQueue queue (4 :: Int))
+  peeked <- atomically (peekTQueue queue)
+  expectInt "peekTQueue answers the front" peeked 4
+  stillThere <- atomically (readTQueue queue)
+  expectInt "peekTQueue leaves the value in place" stillThere 4
+  atomically (writeTQueue queue 5)
+  tried <- atomically (tryPeekTQueue queue)
+  expect "tryPeekTQueue answers the front" (show tried) "Just 5"
+  atomically (unGetTQueue queue 6)
+  next <- atomically (readTQueue queue)
+  expectInt "unGetTQueue puts a value in front" next 6
+
+flushing :: IO ()
+flushing = do
+  queue <- newTQueueIO
+  atomically (writeOneToThree queue)
+  drained <- atomically (flushTQueue queue)
+  expect "flushTQueue drains in order" (show drained) "[1,2,3]"
+  after <- atomically (flushTQueue queue)
+  expect "flushTQueue on an empty queue" (show after) "[]"
+
+emptiness :: IO ()
+emptiness = do
+  queue <- newTQueueIO
+  empty <- atomically (isEmptyTQueue queue)
+  expect "isEmptyTQueue on a new queue" (show empty) "True"
+  atomically (writeTQueue queue (0 :: Int))
+  full <- atomically (isEmptyTQueue queue)
+  expect "isEmptyTQueue after a write" (show full) "False"

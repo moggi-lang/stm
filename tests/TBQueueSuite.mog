@@ -1,0 +1,72 @@
+-- | 'Control.Concurrent.STM.TBQueue': capacity tracking, the full and empty
+-- questions, and draining.
+module TBQueueSuite (tbQueueSuite) where
+
+import Control.Concurrent.STM
+import Support (expect, expectInt)
+
+tbQueueSuite :: IO ()
+tbQueueSuite = do
+  capacity
+  fillingUp
+  draining
+  ungetting
+
+capacity :: IO ()
+capacity = do
+  queue <- newTBQueueIO 3
+  size <- atomically (lengthTBQueue queue)
+  expect "a new TBQueue is empty" (show size) "0"
+  expect "capacityTBQueue answers the size" (show (capacityTBQueue queue)) "3"
+
+writeTwo :: TBQueue Int -> STM ()
+writeTwo queue = do
+  writeTBQueue queue 1
+  writeTBQueue queue 2
+
+overflow :: TBQueue Int -> STM Bool
+overflow queue = do
+  writeTBQueue queue 3
+  pure False
+
+fillingUp :: IO ()
+fillingUp = do
+  queue <- newTBQueueIO 2
+  full <- atomically (isFullTBQueue queue)
+  expect "a new TBQueue is not full" (show full) "False"
+  atomically (writeTwo queue)
+  size <- atomically (lengthTBQueue queue)
+  expect "lengthTBQueue counts what was written" (show size) "2"
+  nowFull <- atomically (isFullTBQueue queue)
+  expect "a full TBQueue says so" (show nowFull) "True"
+  refused <- atomically (orElse (overflow queue) (pure True))
+  expect "writing to a full TBQueue retries" (show refused) "True"
+
+writeOneToThree :: TBQueue Int -> STM ()
+writeOneToThree queue = do
+  writeTBQueue queue 1
+  writeTBQueue queue 2
+  writeTBQueue queue 3
+
+draining :: IO ()
+draining = do
+  queue <- newTBQueueIO 4
+  atomically (writeOneToThree queue)
+  drained <- atomically (flushTBQueue queue)
+  expect "flushTBQueue drains in order" (show drained) "[1,2,3]"
+  size <- atomically (lengthTBQueue queue)
+  expect "flushTBQueue frees the capacity" (show size) "0"
+  empty <- atomically (tryReadTBQueue queue)
+  expect "tryReadTBQueue on a flushed queue" (show empty) "Nothing"
+
+ungetting :: IO ()
+ungetting = do
+  queue <- newTBQueueIO 2
+  atomically (writeTBQueue queue (1 :: Int))
+  front <- atomically (peekTBQueue queue)
+  expectInt "peekTBQueue answers the front" front 1
+  atomically (unGetTBQueue queue 0)
+  size <- atomically (lengthTBQueue queue)
+  expect "unGetTBQueue counts as an element" (show size) "2"
+  next <- atomically (readTBQueue queue)
+  expectInt "unGetTBQueue puts a value in front" next 0

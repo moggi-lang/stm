@@ -1,0 +1,165 @@
+{-# LANGUAGE NoImplicitPrelude #-}
+
+-- | Unbounded transactional queues.
+--
+-- A 'TQueue' is like a 'Control.Concurrent.STM.TChan.TChan' with two important
+-- differences:
+--
+--  * it has faster throughput than both 'Control.Concurrent.STM.TChan.TChan'
+--    and 'Control.Concurrent.Chan.Chan' (although the costs are amortised, so
+--    the cost of individual operations can vary a lot);
+--
+--  * it does /not/ provide equivalents of
+--    'Control.Concurrent.STM.TChan.dupTChan' and
+--    'Control.Concurrent.STM.TChan.cloneTChan'.
+--
+-- The implementation is the traditional purely-functional queue: two lists,
+-- which give amortised /O(1)/ enqueue and dequeue.
+module Control.Concurrent.STM.TQueue
+  ( -- * TQueue
+    TQueue
+  , newTQueue
+  , newTQueueIO
+  , readTQueue
+  , tryReadTQueue
+  , flushTQueue
+  , peekTQueue
+  , tryPeekTQueue
+  , writeTQueue
+  , unGetTQueue
+  , isEmptyTQueue
+  ) where
+
+import Control.Applicative (pure)
+import Control.Concurrent.STM.TVar (TVar, newTVar, newTVarIO, readTVar, writeTVar)
+import Control.Monad (Monad(..), unless)
+import Control.Monad.STM (STM, orElse, retry)
+import Data.Bool (Bool(..))
+import Data.Eq (Eq(..))
+import Data.Functor (map)
+import Data.List (null, reverse, (:), (++))
+import Data.Maybe (Maybe(..))
+import Moggi.Err (error)
+import Moggi.Internal.Base
+import System.IO (IO)
+
+-- | An abstract type representing an unbounded FIFO channel.
+data TQueue a = TQueue (TVar [a]) (TVar [a])
+
+-- | Queues are equal when they share their read end, which is what makes two
+-- views of one queue the same queue.
+instance Eq (TQueue a) where
+  (==) left right = case left of
+    TQueue leftRead _ -> case right of
+      TQueue rightRead _ -> leftRead == rightRead
+
+-- | Build and return a new instance of 'TQueue'.
+newTQueue :: STM (TQueue a)
+newTQueue = do
+  readCell <- newTVar []
+  writeCell <- newTVar []
+  pure (TQueue readCell writeCell)
+
+-- | @IO@ version of 'newTQueue', for building a top-level 'TQueue'.
+newTQueueIO :: IO (TQueue a)
+newTQueueIO = do
+  readCell <- newTVarIO []
+  writeCell <- newTVarIO []
+  pure (TQueue readCell writeCell)
+
+-- | Write a value to a 'TQueue'.
+writeTQueue :: TQueue a -> a -> STM ()
+writeTQueue queue value = case queue of
+  TQueue _ writeCell -> do
+    listend <- readTVar writeCell
+    writeTVar writeCell (value : listend)
+
+-- | The front of a non-empty list, and the rest. The caller has already
+-- established that the list is non-empty; the empty case is not reachable.
+frontOf :: String -> [a] -> (a, [a])
+frontOf what values = case values of
+  value : rest -> (value, rest)
+  [] -> error what
+
+-- | Read the next value from a 'TQueue'; retry while it is empty.
+readTQueue :: TQueue a -> STM a
+readTQueue queue = case queue of
+  TQueue readCell writeCell -> do
+    xs <- readTVar readCell
+    case xs of
+      value : rest -> do
+        writeTVar readCell rest
+        pure value
+      [] -> do
+        ys <- readTVar writeCell
+        case ys of
+          [] -> retry
+          _ -> case frontOf "Control.Concurrent.STM.TQueue.readTQueue: empty write list" (reverse ys) of
+            (value, rest) -> do
+              writeTVar writeCell []
+              writeTVar readCell rest
+              pure value
+
+-- | A version of 'readTQueue' that does not retry: 'Nothing' when the queue is
+-- empty.
+tryReadTQueue :: TQueue a -> STM (Maybe a)
+tryReadTQueue queue = case queue of
+  TQueue _ _ -> orElse (map Just (readTQueue queue)) (pure Nothing)
+
+-- | Read the entire contents of a 'TQueue' into a list. This never retries.
+flushTQueue :: TQueue a -> STM [a]
+flushTQueue queue = case queue of
+  TQueue readCell writeCell -> do
+    xs <- readTVar readCell
+    ys <- readTVar writeCell
+    unless (null xs) (writeTVar readCell [])
+    unless (null ys) (writeTVar writeCell [])
+    pure (xs ++ reverse ys)
+
+-- | The next value of a 'TQueue' without removing it; retry while it is empty.
+peekTQueue :: TQueue a -> STM a
+peekTQueue queue = case queue of
+  TQueue readCell writeCell -> do
+    xs <- readTVar readCell
+    case xs of
+      value : _ -> pure value
+      [] -> do
+        ys <- readTVar writeCell
+        case ys of
+          [] -> retry
+          _ -> case frontOf "Control.Concurrent.STM.TQueue.peekTQueue: empty write list" (reverse ys) of
+            (value, rest) -> do
+              writeTVar writeCell []
+              writeTVar readCell (value : rest)
+              pure value
+
+-- | A version of 'peekTQueue' that does not retry: 'Nothing' when the queue is
+-- empty.
+tryPeekTQueue :: TQueue a -> STM (Maybe a)
+tryPeekTQueue queue = do
+  found <- tryReadTQueue queue
+  case found of
+    Nothing -> pure Nothing
+    Just value -> do
+      unGetTQueue queue value
+      pure found
+
+-- | Put a value back at the front of a 'TQueue'.
+unGetTQueue :: TQueue a -> a -> STM ()
+unGetTQueue queue value = case queue of
+  TQueue readCell _ -> do
+    xs <- readTVar readCell
+    writeTVar readCell (value : xs)
+
+-- | Whether the 'TQueue' is empty.
+isEmptyTQueue :: TQueue a -> STM Bool
+isEmptyTQueue queue = case queue of
+  TQueue readCell writeCell -> do
+    xs <- readTVar readCell
+    case xs of
+      _ : _ -> pure False
+      [] -> do
+        ys <- readTVar writeCell
+        case ys of
+          [] -> pure True
+          _ -> pure False

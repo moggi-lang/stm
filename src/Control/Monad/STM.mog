@@ -1,0 +1,63 @@
+{-# LANGUAGE NoImplicitPrelude #-}
+
+-- | Software Transactional Memory: a modular composable concurrency
+-- abstraction. See
+--
+--  * /Composable memory transactions/, by Tim Harris, Simon Marlow, Simon
+--    Peyton Jones, and Maurice Herlihy, in
+--    /ACM Conference on Principles and Practice of Parallel Programming/ 2005.
+--
+-- This module defines the 'STM' monad; you probably want to import
+-- "Control.Concurrent.STM", which exports this module and the transactional
+-- variables and channels built on it.
+--
+-- The transaction machinery itself lives in 'Moggi.Internal.Conc.Sync', beside
+-- the rest of @base@'s concurrency state. It is optimistic: transactions run
+-- without a lock and validate their reads when they commit. The remaining
+-- differences from GHC are listed in @docs/differences-to-haskell.md@.
+module Control.Monad.STM
+  ( STM
+  , atomically
+  , retry
+  , orElse
+  , check
+  , throwSTM
+  , rethrowSTM
+  , catchSTM
+  ) where
+
+import Control.Monad (Monad(..))
+import Control.Applicative (pure)
+import Control.Exception (Exception)
+import Control.Monad.Fix (MonadFix(..))
+import Data.Bool (Bool(..))
+import Moggi.Internal.Base
+import Moggi.Internal.Conc.Sync (STM, atomically, catchSTM, mfixSTM, orElse, retry, throwSTM)
+import System.IO (IO)
+
+-- | Check that the boolean condition is true and, if not, 'retry'.
+--
+-- In other words, @check b = unless b retry@.
+check :: Bool -> STM ()
+check condition = case condition of
+  True -> pure ()
+  False -> retry
+
+-- | Like 'throwSTM', but the exception is passed on as it is.
+--
+-- GHC attaches the raising call stack to 'throwSTM'; 'rethrowSTM' re-raises an
+-- exception a handler caught without adding another frame. A strict runtime
+-- attaches no stack trace to a constructed exception, so the two are the same
+-- function here, and both spellings are exported because @stm@ exports both.
+rethrowSTM :: Exception e => e -> STM a
+rethrowSTM exception = throwSTM exception
+
+-- | The fixed point of a transaction: the body runs once with a reference to
+-- its own result, which is published when the body returns. This is the guarded
+-- fixed point the strict runtime offers, the same one 'Control.Monad.Fix.mfix'
+-- has for 'IO', so the knot it ties is a recursive function -- a function is
+-- the usual shape -- and applying the reference while the body is still
+-- running raises the guarded cell's 'ErrorCall' instead of answering a
+-- placeholder.
+instance MonadFix STM where
+  mfix = mfixSTM

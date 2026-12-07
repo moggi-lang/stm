@@ -1,0 +1,33 @@
+-- | GHC @stm@'s @stm047@: a retry that is not reached is harmless, and a
+-- transaction that retries after touching nothing reports
+-- 'BlockedIndefinitelyOnSTM'.
+--
+-- The original test's last case retries after reading one 'TVar' that no thread
+-- can write. GHC reports it from its global deadlock detection; Moggi has no
+-- such detection and the attempt would park forever, as documented in
+-- @docs/differences-to-haskell.md@, so that case is not ported.
+module Stm047 (stm047Suite) where
+
+import Control.Concurrent.STM
+import Control.Exception (BlockedIndefinitelyOnSTM(..), try)
+import Support (expectInt)
+import System.Exit (die)
+
+noReads :: STM ()
+noReads = retry
+
+stm047Suite :: IO ()
+stm047Suite = do
+  t1 <- atomically (newTVar (0 :: Int))
+  r <-
+    atomically (do
+      r1 <- readTVar t1
+      case r1 /= 0 of
+        True -> retry
+        False -> pure ()
+      pure r1)
+  expectInt "stm047: survives a retry that is not reached" r 0
+  none <- try (atomically noReads)
+  case none of
+    Left BlockedIndefinitelyOnSTM -> pure ()
+    Right () -> die "FAIL: stm047: a retry with no reads did not block"

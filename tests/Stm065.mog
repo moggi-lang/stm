@@ -1,0 +1,16 @@
+-- | GHC @stm@'s @stm065@: the first 'orElse' branch writes and completes, so
+-- its write survives the fallback branch.
+module Stm065 (stm065Suite) where
+
+import Control.Concurrent.STM
+import Support (expect)
+
+stm065Suite :: IO ()
+stm065Suite = do
+  x <-
+    atomically (do
+      r <- newTVar []
+      writeTVar r [2 :: Int]
+      orElse (writeTVar r []) (pure ())
+      readTVar r)
+  expect "stm065: a completing orElse branch keeps its write" (show x) "[]"

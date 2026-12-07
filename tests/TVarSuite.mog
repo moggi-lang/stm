@@ -1,0 +1,68 @@
+-- | 'Control.Concurrent.STM.TVar': the convenience operations over a variable
+-- and the two 'IO' entry points.
+module TVarSuite (tVarSuite) where
+
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.STM
+import Support (expect, expectInt)
+
+tVarSuite :: IO ()
+tVarSuite = do
+  modifications
+  stateAndSwap
+  readingOutsideATransaction
+  weakPointer
+  registeredDelay
+
+modifications :: IO ()
+modifications = do
+  variable <- newTVarIO (10 :: Int)
+  atomically (modifyTVar variable (\value -> value + 1))
+  atomically (modifyTVar variable (\value -> value * 2))
+  result <- atomically (readTVar variable)
+  expectInt "modifyTVar updates in place" result 22
+  atomically (modifyTVar' variable (\value -> value + 1))
+  strict <- atomically (readTVar variable)
+  expectInt "modifyTVar' updates in place" strict 23
+
+stateAndSwap :: IO ()
+stateAndSwap = do
+  variable <- newTVarIO (1 :: Int)
+  answer <- atomically (stateTVar variable (\state -> (state * 10, state + 1)))
+  next <- atomically (readTVar variable)
+  expectInt "stateTVar answers the side value" answer 10
+  expectInt "stateTVar writes the new state" next 2
+  swapped <- atomically (swapTVar variable 5)
+  expectInt "swapTVar answers the old value" swapped 2
+  now <- readTVarIO variable
+  expectInt "swapTVar writes the new value" now 5
+
+readingOutsideATransaction :: IO ()
+readingOutsideATransaction = do
+  variable <- newTVarIO (3 :: Int)
+  outside <- readTVarIO variable
+  expectInt "readTVarIO reads without a transaction" outside 3
+
+weakPointer :: IO ()
+weakPointer = do
+  variable <- newTVarIO (0 :: Int)
+  _ <- mkWeakTVar variable (pure ())
+  inside <- readTVarIO variable
+  expectInt "mkWeakTVar leaves the variable usable" inside 0
+
+registeredDelay :: IO ()
+registeredDelay = do
+  flag <- registerDelay 20000
+  fired <- pollBool flag 200
+  expect "registerDelay fires its Bool" (show fired) "True"
+
+pollBool :: TVar Bool -> Int -> IO Bool
+pollBool variable attempts = do
+  value <- readTVarIO variable
+  case value of
+    True -> pure True
+    False -> case attempts == 0 of
+      True -> pure False
+      False -> do
+        threadDelay 10000
+        pollBool variable (attempts - 1)

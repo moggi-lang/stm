@@ -1,0 +1,81 @@
+-- | GHC @stm@'s @stm048@: nested 'orElse' keeps only the branch that completes,
+-- rolls back a retrying branch's write, and takes the fallback branch.
+--
+-- T6 of the original test retries with both branches of an 'orElse'. GHC
+-- reports it from its global deadlock detection; Moggi has no such detection
+-- and the attempt would park forever, as documented in
+-- @docs/differences-to-haskell.md@, so T6 is not ported.
+module Stm048 (stm048Suite) where
+
+import Control.Concurrent.STM
+import Support (expectInt)
+
+initTVars :: STM (TVar Int, TVar Int)
+initTVars = do
+  v1 <- newTVar 0
+  v2 <- newTVar 0
+  pure (v1, v2)
+
+-- Increment v1, retry.
+optionOne :: TVar Int -> TVar Int -> STM ()
+optionOne v1 v2 = do
+  x <- readTVar v1
+  writeTVar v1 (x + 10)
+  retry
+
+-- Increment v2, don't retry.
+optionTwo :: TVar Int -> TVar Int -> STM ()
+optionTwo v1 v2 = do
+  x <- readTVar v2
+  writeTVar v2 (x + 10)
+
+-- The retrying branch's write is abandoned, so only v2 moves.
+elseTestA :: TVar Int -> TVar Int -> STM ()
+elseTestA v1 v2 = orElse (optionOne v1 v2) (optionTwo v1 v2)
+
+-- The completing branch comes first, so it is the one that runs.
+elseTestB :: TVar Int -> TVar Int -> STM ()
+elseTestB v1 v2 = orElse (optionTwo v1 v2) (optionOne v1 v2)
+
+elseTestC :: TVar Int -> TVar Int -> STM ()
+elseTestC v1 v2 = orElse (optionTwo v1 v2) (optionTwo v1 v2)
+
+-- Nested use of 'orElse': combine (optionOne and optionOne) with optionTwo.
+elseTestD :: TVar Int -> TVar Int -> STM ()
+elseTestD v1 v2 = orElse (orElse (optionOne v1 v2) (optionOne v1 v2)) (optionTwo v1 v2)
+
+-- Nested use of 'orElse': combine (optionOne and optionTwo) with optionTwo.
+elseTestE :: TVar Int -> TVar Int -> STM ()
+elseTestE v1 v2 = orElse (orElse (optionOne v1 v2) (optionTwo v1 v2)) (optionTwo v1 v2)
+
+snapshot :: TVar Int -> TVar Int -> STM (Int, Int)
+snapshot v1 v2 = do
+  s1 <- readTVar v1
+  s2 <- readTVar v2
+  pure (s1, s2)
+
+assertSnapshot :: String -> TVar Int -> TVar Int -> Int -> Int -> IO ()
+assertSnapshot name v1 v2 want1 want2 = do
+  (got1, got2) <- atomically (snapshot v1 v2)
+  expectInt (name <> ": first component") got1 want1
+  expectInt (name <> ": second component") got2 want2
+
+iteration :: Int -> IO ()
+iteration n = do
+  (sv1, sv2) <- atomically initTVars
+  atomically (elseTestA sv1 sv2)
+  assertSnapshot "T1" sv1 sv2 0 10
+  atomically (elseTestB sv1 sv2)
+  assertSnapshot "T2" sv1 sv2 0 20
+  atomically (elseTestC sv1 sv2)
+  assertSnapshot "T3" sv1 sv2 0 30
+  atomically (elseTestD sv1 sv2)
+  assertSnapshot "T4" sv1 sv2 0 40
+  atomically (elseTestE sv1 sv2)
+  assertSnapshot "T5" sv1 sv2 0 50
+  case n == 0 of
+    True -> pure ()
+    False -> iteration (n - 1)
+
+stm048Suite :: IO ()
+stm048Suite = iteration 10

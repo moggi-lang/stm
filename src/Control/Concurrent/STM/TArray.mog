@@ -1,0 +1,113 @@
+{-# LANGUAGE NoImplicitPrelude #-}
+
+-- | Transactional arrays: arrays whose elements are 'TVar's, so a transaction
+-- reads and writes them like any other transactional variable.
+--
+-- A 'TArray' is conceptually an @Array i (TVar e)@, and that is exactly how it
+-- is built: the immutable array holds the cells and the 'MArray' interface
+-- indexes into them. A cell holds @Just@ a value, or 'Nothing' when the array
+-- came from 'newArray_' and the slot was never written, so reading such a slot
+-- raises, which is what an unwritten slot does on GHC too.
+--
+-- The unlifted-array representation @stm@ uses on recent GHCs has no portable
+-- counterpart and is not provided.
+module Control.Concurrent.STM.TArray (TArray) where
+
+import Data.List ((:))
+import Control.Applicative (pure)
+import Control.Concurrent.STM.TVar (TVar, newTVar, newTVarIO, readTVar, readTVarIO, writeTVar)
+import Control.Monad (Monad(..))
+import Control.Monad.STM (STM, atomically)
+import Data.Array (Array, bounds, elems, listArray)
+import Data.Array.IArray (IArray(numElements, unsafeAt))
+import Data.Array.MArray (MArray(..))
+import Data.Eq (Eq(..))
+import Data.Int (Int)
+import Data.Ix (safeRangeSize)
+import Data.Maybe (Maybe(..))
+import Data.Num ((-))
+import Moggi.Err (error)
+import Moggi.Internal.Base
+import System.IO (IO)
+
+-- | A transactional array, supporting the usual 'MArray' interface for mutable
+-- arrays, in 'STM' and in 'IO'.
+newtype TArray i e = TArray (Array i (TVar (Maybe e)))
+
+-- | Arrays are equal when their cells are: every 'TArray' owns its cells, so
+-- comparing them element by element is comparing the arrays' identities, and
+-- two empty arrays are equal whatever their bounds. The context is @stm@'s
+-- @(Eq i, Eq e)@; the comparison cannot go through 'Eq' on the wrapped
+-- 'Array', which would demand @Ix i@, so it uses the unconstrained 'bounds'
+-- and 'elems' instead.
+instance (Eq i, Eq e) => Eq (TArray i e) where
+  (==) left right = case left of
+    TArray cells -> case right of
+      TArray other -> equalCells cells other
+
+-- | The body of the 'Eq' instance, over the cells rather than the whole array.
+-- The empty case comes first so that two arrays with no slots compare equal
+-- even when their bounds differ, as @stm@ compares them.
+equalCells :: (Eq i, Eq a) => Array i a -> Array i a -> Bool
+equalCells left right = case elems left of
+  [] -> case elems right of
+    [] -> True
+    _ -> False
+  leftValues -> case elems right of
+    [] -> False
+    rightValues -> bounds left == bounds right && leftValues == rightValues
+
+-- | The value of a cell that was never written.
+unwrittenSlot :: String -> Maybe e -> e
+unwrittenSlot what stored = case stored of
+  Just value -> value
+  Nothing -> error what
+
+instance MArray TArray e STM where
+  getBounds array = case array of
+    TArray cells -> pure (bounds cells)
+  getNumElements array = case array of
+    TArray cells -> pure (numElements cells)
+  newArray b initial = do
+    cells <- rep (safeRangeSize b) (newTVar (Just initial))
+    pure (TArray (listArray b cells))
+  unsafeNewArray_ b = do
+    cells <- rep (safeRangeSize b) (newTVar Nothing)
+    pure (TArray (listArray b cells))
+  unsafeRead array offset = case array of
+    TArray cells -> do
+      stored <- readTVar (unsafeAt cells offset)
+      pure (unwrittenSlot "MArray: undefined array element" stored)
+  unsafeWrite array offset value = case array of
+    TArray cells -> writeTVar (unsafeAt cells offset) (Just value)
+
+-- | Writes are slow in 'IO': every one of them is a transaction of its own.
+instance MArray TArray e IO where
+  getBounds array = case array of
+    TArray cells -> pure (bounds cells)
+  getNumElements array = case array of
+    TArray cells -> pure (numElements cells)
+  newArray b initial = do
+    cells <- rep (safeRangeSize b) (newTVarIO (Just initial))
+    pure (TArray (listArray b cells))
+  unsafeNewArray_ b = do
+    cells <- rep (safeRangeSize b) (newTVarIO Nothing)
+    pure (TArray (listArray b cells))
+  unsafeRead array offset = case array of
+    TArray cells -> do
+      stored <- readTVarIO (unsafeAt cells offset)
+      pure (unwrittenSlot "MArray: undefined array element" stored)
+  unsafeWrite array offset value = case array of
+    TArray cells -> atomically (writeTVar (unsafeAt cells offset) (Just value))
+
+-- | Build @count@ values with the given action, keeping them in reverse order
+-- of construction. Every cell is identical, so the order is not observable.
+rep :: Monad m => Int -> m a -> m [a]
+rep count action = repGo count [] action
+
+repGo :: Monad m => Int -> [a] -> m a -> m [a]
+repGo count values action = case count of
+  0 -> pure values
+  _ -> do
+    value <- action
+    repGo (count - 1) (value : values) action

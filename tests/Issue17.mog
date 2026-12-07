@@ -1,0 +1,53 @@
+-- | GHC @stm@'s @Issue17@: a 'TBQueue' with capacity 0 is both empty and full,
+-- and writing or ungetting into it retries instead of changing it.
+--
+-- See https://github.com/haskell/stm/pull/19, contributed by Alexey Kuleshevich.
+module Issue17 (issue17Suite) where
+
+import Control.Concurrent.STM
+import Support (assertTrue, expect)
+import System.Exit (die)
+
+issue17Suite :: IO ()
+issue17Suite = do
+  -- New queue capacity is set to 0.
+  queueIO <- newTBQueueIO 0
+  assertNoCapacityTBQueue queueIO
+  -- Same as above, except created within STM.
+  queueSTM <- atomically (newTBQueue 0)
+  assertNoCapacityTBQueue queueSTM
+
+assertNoCapacityTBQueue :: TBQueue Int -> IO ()
+assertNoCapacityTBQueue queue = do
+  assertEmptyTBQueue queue
+  assertFullTBQueue queue
+  -- Attempt to write into the queue.
+  eValWrite <-
+    atomically (orElse (map Left (writeTBQueue queue 217)) (map Right (tryReadTBQueue queue)))
+  case eValWrite of
+    Right Nothing -> pure ()
+    _ -> die "FAIL: Issue17: writeTBQueue changed a queue with no capacity"
+  eValUnGet <-
+    atomically (orElse (map Left (unGetTBQueue queue 218)) (map Right (tryReadTBQueue queue)))
+  case eValUnGet of
+    Right Nothing -> pure ()
+    _ -> die "FAIL: Issue17: unGetTBQueue changed a queue with no capacity"
+  -- Make sure that the attempt to write didn't affect the queue.
+  assertEmptyTBQueue queue
+  assertFullTBQueue queue
+
+assertEmptyTBQueue :: TBQueue Int -> IO ()
+assertEmptyTBQueue queue = do
+  empty <- atomically (isEmptyTBQueue queue)
+  assertTrue "Issue17: isEmptyTBQueue should return True" empty
+  readValue <- atomically (tryReadTBQueue queue)
+  expect "Issue17: tryReadTBQueue should return Nothing" (show readValue) "Nothing"
+  peekValue <- atomically (tryPeekTBQueue queue)
+  expect "Issue17: tryPeekTBQueue should return Nothing" (show peekValue) "Nothing"
+  flushed <- atomically (flushTBQueue queue)
+  expect "Issue17: flushTBQueue should return []" (show flushed) "[]"
+
+assertFullTBQueue :: TBQueue Int -> IO ()
+assertFullTBQueue queue = do
+  full <- atomically (isFullTBQueue queue)
+  assertTrue "Issue17: isFullTBQueue should return True" full

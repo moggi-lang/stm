@@ -1,0 +1,76 @@
+-- | Transactions under real concurrency: a producer thread feeding a
+-- 'Control.Concurrent.STM.TQueue.TQueue' and a consumer draining it, and a
+-- 'Control.Concurrent.STM.TMVar.TMVar' handoff with a timeout.
+module ConcurrentSuite (concurrentSuite) where
+
+import Control.Concurrent (forkIO)
+import Control.Concurrent.STM
+import Support (expect, expectInt)
+
+concurrentSuite :: IO ()
+concurrentSuite = do
+  producerConsumer
+  handoffWithTimeout
+  contendedIncrements
+
+-- | Two threads hammering one variable: every commit must validate against the
+-- version it read, so a transaction that lost a race runs again and no
+-- increment is lost.
+contendedIncrements :: IO ()
+contendedIncrements = do
+  counter <- newTVarIO (0 :: Int)
+  done <- newEmptyTMVarIO
+  _ <- forkIO (do
+    bump counter 200
+    atomically (putTMVar done ()))
+  bump counter 200
+  _ <- atomically (takeTMVar done)
+  total <- atomically (readTVar counter)
+  expectInt "two threads increment one TVar without losing updates" total 400
+
+bump :: TVar Int -> Int -> IO ()
+bump variable remaining = case remaining of
+  0 -> pure ()
+  _ -> do
+    atomically (modifyTVar variable (\value -> value + 1))
+    bump variable (remaining - 1)
+
+producerConsumer :: IO ()
+producerConsumer = do
+  queue <- newTQueueIO
+  total <- newTVarIO (0 :: Int)
+  _ <- forkIO (writeItems queue 1 10)
+  consume queue total 10
+  result <- atomically (readTVar total)
+  expectInt "a TQueue carries ten items between threads" result 55
+
+writeItems :: TQueue Int -> Int -> Int -> IO ()
+writeItems queue current last = case current > last of
+  True -> pure ()
+  False -> do
+    atomically (writeTQueue queue current)
+    writeItems queue (current + 1) last
+
+consume :: TQueue Int -> TVar Int -> Int -> IO ()
+consume queue total remaining = case remaining of
+  0 -> pure ()
+  _ -> do
+    value <- atomically (readTQueue queue)
+    atomically (modifyTVar total (\running -> running + value))
+    consume queue total (remaining - 1)
+
+takeWithTimeout :: TMVar Int -> TVar Bool -> STM (Maybe Int)
+takeWithTimeout box timeout = orElse (do
+  value <- takeTMVar box
+  pure (Just value)) (do
+  expired <- readTVar timeout
+  check expired
+  pure Nothing)
+
+handoffWithTimeout :: IO ()
+handoffWithTimeout = do
+  box <- newEmptyTMVarIO
+  timeout <- registerDelay 5000000
+  _ <- forkIO (atomically (putTMVar box (11 :: Int)))
+  received <- atomically (takeWithTimeout box timeout)
+  expect "a TMVar hands a value to another thread" (show received) "Just 11"

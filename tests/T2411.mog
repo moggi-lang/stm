@@ -1,0 +1,101 @@
+-- | GHC @stm@'s @T2411@: 1100 threads each run a transaction that writes a
+-- shared variable and, for every 25th input, raises @AssertionFailed@ with a
+-- plain 'Control.Exception.throw'. 'catchSTM' must recover, answering the
+-- exception's 'show', and the failed attempt's write must not be applied.
+--
+-- GHC's @all.T@ runs this case with @ignore_stdout@, so the port does not print
+-- the 1100 interleaved answers: it checks each thread's answer against what the
+-- case would have printed instead.
+--
+-- The threads are forked and joined by tail-recursive helpers rather than
+-- 'mapM_': Moggi is strict, so 'mapM_' nests 1100 binds and would exhaust a host
+-- thread's stack before the last 'forkIO'. The join also keeps the process
+-- alive until every thread's answer has been counted, which the original leaves
+-- to the RTS.
+module T2411 (t2411Suite) where
+
+import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent.STM
+import Control.Exception (AssertionFailed(..), SomeException, throw)
+import Support (expectInt)
+import Text.Read (read)
+
+-- | The inputs GHC's test derives: @1..100@ then @1..1000@, shown as strings.
+inputs :: [String]
+inputs = map show ([1 .. 100] ++ [1 .. 1000])
+
+volume :: Int
+volume = 1100
+
+-- | Whether this input is one the transaction raises for.
+simulated :: String -> Bool
+simulated s = ((read s) :: Int) `mod` 25 == 0
+
+-- | The message the transaction raises for a simulated input.
+message :: String -> String
+message s = "SimulatedException " <> s
+
+-- | What the case has to answer for one input: the recovered exception's 'show'
+-- for a simulated one, and the input itself otherwise.
+expected :: String -> String
+expected s = case simulated s of
+  True -> message s
+  False -> s
+
+transaction :: TVar String -> String -> STM String
+transaction variable s = do
+  writeTVar variable "testing"
+  case simulated s of
+    True -> throw (AssertionFailed (message s))
+    False -> pure s
+
+recover :: SomeException -> STM String
+recover exception = pure (show exception)
+
+one :: TVar String -> TVar Int -> TVar Int -> String -> IO ()
+one variable done unexpected s = do
+  x <- atomically (catchSTM (transaction variable s) recover)
+  atomically (do
+    modifyTVar' done (+ 1)
+    case x == expected s of
+      True -> pure ()
+      False -> modifyTVar' unexpected (+ 1))
+
+spawn :: TVar String -> TVar Int -> TVar Int -> [String] -> IO ()
+spawn variable done unexpected rest = case rest of
+  [] -> pure ()
+  s : remaining -> do
+    _ <- forkIO (one variable done unexpected s)
+    spawn variable done unexpected remaining
+
+-- | Wait, with a bound, until every forked thread has finished. A thread that
+-- never finishes fails the case instead of hanging the run.
+waitFor :: TVar Int -> Int -> IO Int
+waitFor done attempts = do
+  finished <- atomically (readTVar done)
+  case finished >= volume of
+    True -> pure finished
+    False -> case attempts of
+      0 -> pure finished
+      _ -> do
+        threadDelay 10000
+        waitFor done (attempts - 1)
+
+countSimulated :: Int -> [String] -> Int
+countSimulated total rest = case rest of
+  [] -> total
+  s : remaining -> case simulated s of
+    True -> countSimulated (total + 1) remaining
+    False -> countSimulated total remaining
+
+t2411Suite :: IO ()
+t2411Suite = do
+  variable <- atomically (newTVar "test")
+  done <- newTVarIO 0
+  unexpected <- newTVarIO 0
+  spawn variable done unexpected inputs
+  finished <- waitFor done 1000
+  wrong <- atomically (readTVar unexpected)
+  expectInt "T2411: every forked transaction finished" finished volume
+  expectInt "T2411: the raising inputs are every 25th of both ranges" (countSimulated 0 inputs) 44
+  expectInt "T2411: catchSTM answers the exception's show for every raise" wrong 0

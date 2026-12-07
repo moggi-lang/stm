@@ -1,0 +1,50 @@
+-- | The shared harness for the @stm@ package's test modules.
+--
+-- Every case asserts; the first failure is named and stops the run with a
+-- non-zero exit. A module's whole test is one @...Suite :: IO ()@ the aggregator
+-- 'Suite.mog' calls.
+module Support
+  ( assertTrue
+  , commit
+  , expect
+  , expectInt
+  , pollTVar
+  ) where
+
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.STM.TVar (TVar, readTVar)
+import Control.Monad.STM (STM, atomically)
+import System.Exit (die)
+
+-- | Finish a transaction with a value. The signature pins the monad, which a
+-- bare 'pure' inside a 'do' block does not: the solver then leaves the
+-- transaction's type open and reports a kind error at the next use.
+commit :: a -> STM a
+commit = pure
+
+-- Pass is silent, fail names the case and stops.
+assertTrue :: String -> Bool -> IO ()
+assertTrue name ok = case ok of
+  True -> pure ()
+  False -> die ("FAIL: " <> name)
+
+expect :: String -> String -> String -> IO ()
+expect name got want = assertTrue (name <> " - got " <> got <> ", want " <> want) (got == want)
+
+expectInt :: String -> Int -> Int -> IO ()
+expectInt name got want = expect name (show got) (show want)
+
+-- | Wait until a 'TVar Int' stops being zero, answering @-1@ if it never does.
+--
+-- Bounded so that a wake-up that never arrives fails the case instead of
+-- hanging the run.
+pollTVar :: TVar Int -> Int -> IO Int
+pollTVar variable attempts = do
+  value <- atomically (readTVar variable)
+  case value == 0 of
+    False -> pure value
+    True -> case attempts of
+      0 -> pure (-1)
+      _ -> do
+        threadDelay 10000
+        pollTVar variable (attempts - 1)

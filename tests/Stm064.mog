@@ -1,0 +1,21 @@
+-- | GHC @stm@'s @stm064@: a write in a nested 'orElse' branch that retries is
+-- rolled back, so the value written outside it is the one committed.
+module Stm064 (stm064Suite) where
+
+import Control.Concurrent.STM (STM, TVar, atomically, newTVar, orElse, readTVar, retry, writeTVar)
+import Support (expectInt)
+
+retryAfterRead :: TVar Int -> STM ()
+retryAfterRead t = do
+  _ <- readTVar t
+  retry
+
+stm064Suite :: IO ()
+stm064Suite = do
+  x <-
+    atomically (do
+      t <- newTVar (1 :: Int)
+      writeTVar t 2
+      orElse (orElse (retryAfterRead t) (pure ())) (pure ())
+      readTVar t)
+  expectInt "stm064: the retried branches leave the committed write" x 2

@@ -1,0 +1,15 @@
+-- | GHC @stm@'s @stm054@: 'newTVarIO' builds a 'TVar' where a top-level
+-- binding cannot call 'atomically'.
+module Stm054 (stm054Suite) where
+
+import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar)
+import Support (expectInt)
+import System.IO.Unsafe (unsafePerformIO)
+
+var :: TVar Int
+var = unsafePerformIO (newTVarIO 3)
+
+stm054Suite :: IO ()
+stm054Suite = do
+  x <- atomically (readTVar var)
+  expectInt "stm054: reads a top-level newTVarIO" x 3

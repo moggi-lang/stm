@@ -1,0 +1,22 @@
+-- | GHC @stm@'s @cloneTChan001@: a clone starts at the original's position and
+-- then advances independently.
+module CloneTChan001 (cloneTChan001Suite) where
+
+import Control.Concurrent.STM
+import Support (assertTrue)
+
+cloneTChan001Suite :: IO ()
+cloneTChan001Suite = do
+  channel <- newTChanIO
+  atomically (writeTChan channel 'a')
+  clone <- atomically (cloneTChan channel)
+  firstOriginal <- atomically (readTChan channel)
+  firstClone <- atomically (readTChan clone)
+  atomically (writeTChan channel 'b')
+  secondOriginal <- atomically (readTChan channel)
+  secondClone <- atomically (readTChan clone)
+  assertTrue "cloneTChan001: the original reads the value it was cloned at" (firstOriginal == 'a')
+  assertTrue "cloneTChan001: the clone reads the value it was cloned at" (firstClone == 'a')
+  assertTrue "cloneTChan001: the original reads the value written after the clone"
+    (secondOriginal == 'b')
+  assertTrue "cloneTChan001: the clone reads the value written after the clone" (secondClone == 'b')

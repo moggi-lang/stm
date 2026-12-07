@@ -1,0 +1,221 @@
+{-# LANGUAGE NoImplicitPrelude #-}
+
+-- | Bounded transactional queues.
+--
+-- A 'TBQueue' is a 'Control.Concurrent.STM.TQueue.TQueue' with a maximum
+-- capacity set when it is created. Writing to a full queue
+-- 'Control.Monad.STM.retry's until an element is removed from it.
+--
+-- The implementation is the traditional purely-functional queue: two lists,
+-- which give amortised /O(1)/ operations. The capacity is tracked as a read
+-- capacity and a write capacity whose sum is what the queue has left, so a
+-- reader and a writer usually touch different cells.
+module Control.Concurrent.STM.TBQueue
+  ( -- * TBQueue
+    TBQueue
+  , newTBQueue
+  , newTBQueueIO
+  , readTBQueue
+  , tryReadTBQueue
+  , flushTBQueue
+  , peekTBQueue
+  , tryPeekTBQueue
+  , writeTBQueue
+  , unGetTBQueue
+  , lengthTBQueue
+  , isEmptyTBQueue
+  , isFullTBQueue
+  , capacityTBQueue
+  ) where
+
+import Control.Applicative (pure)
+import Control.Concurrent.STM.TVar (TVar, newTVar, newTVarIO, readTVar, writeTVar)
+import Control.Monad (Monad(..), unless)
+import Control.Monad.STM (STM, orElse, retry)
+import Data.Bool (Bool(..), (&&))
+import Data.Eq (Eq(..))
+import Data.Functor (map)
+import Data.List (null, reverse, (:), (++))
+import Data.Maybe (Maybe(..))
+import Data.Num ((+), (-))
+import Data.Ord ((>))
+import Moggi.Err (error)
+import Moggi.Internal.Base
+import Numeric.Natural (Natural)
+import System.IO (IO)
+
+-- | An abstract type representing a bounded FIFO channel.
+data TBQueue a = TBQueue (TVar Natural) (TVar [a]) (TVar Natural) (TVar [a]) Natural
+
+-- | Queues are equal when they share their read end.
+instance Eq (TBQueue a) where
+  (==) left right = case left of
+    TBQueue leftRead _ _ _ _ -> case right of
+      TBQueue rightRead _ _ _ _ -> leftRead == rightRead
+
+-- | Build and return a new instance of 'TBQueue'.
+newTBQueue :: Natural -> STM (TBQueue a)
+newTBQueue size = do
+  readCell <- newTVar []
+  writeCell <- newTVar []
+  readSize <- newTVar 0
+  writeSize <- newTVar size
+  pure (TBQueue readSize readCell writeSize writeCell size)
+
+-- | @IO@ version of 'newTBQueue', for building a top-level 'TBQueue'.
+newTBQueueIO :: Natural -> IO (TBQueue a)
+newTBQueueIO size = do
+  readCell <- newTVarIO []
+  writeCell <- newTVarIO []
+  readSize <- newTVarIO 0
+  writeSize <- newTVarIO size
+  pure (TBQueue readSize readCell writeSize writeCell size)
+
+-- | Write a value to a 'TBQueue'; retry while the queue is full.
+writeTBQueue :: TBQueue a -> a -> STM ()
+writeTBQueue queue value = case queue of
+  TBQueue readSize _ writeSize writeCell _ -> do
+    room <- readTVar writeSize
+    case room > 0 of
+      True -> writeTVar writeSize (room - 1)
+      False -> do
+        returned <- readTVar readSize
+        case returned > 0 of
+          True -> do
+            writeTVar readSize 0
+            writeTVar writeSize (returned - 1)
+          False -> retry
+    listend <- readTVar writeCell
+    writeTVar writeCell (value : listend)
+
+-- | The front of a non-empty list and the rest; the empty case is not
+-- reachable, the caller having checked the list is non-empty.
+frontOf :: String -> [a] -> (a, [a])
+frontOf what values = case values of
+  value : rest -> (value, rest)
+  [] -> error what
+
+-- | Read the next value from a 'TBQueue'; retry while it is empty.
+readTBQueue :: TBQueue a -> STM a
+readTBQueue queue = case queue of
+  TBQueue readSize readCell _ writeCell _ -> do
+    xs <- readTVar readCell
+    returned <- readTVar readSize
+    writeTVar readSize (returned + 1)
+    case xs of
+      value : rest -> do
+        writeTVar readCell rest
+        pure value
+      [] -> do
+        ys <- readTVar writeCell
+        case ys of
+          [] -> retry
+          _ -> case frontOf "Control.Concurrent.STM.TBQueue.readTBQueue: empty write list" (reverse ys) of
+            (value, rest) -> do
+              writeTVar writeCell []
+              writeTVar readCell rest
+              pure value
+
+-- | A version of 'readTBQueue' that does not retry: 'Nothing' when the queue is
+-- empty.
+tryReadTBQueue :: TBQueue a -> STM (Maybe a)
+tryReadTBQueue queue = case queue of
+  TBQueue _ _ _ _ _ -> orElse (map Just (readTBQueue queue)) (pure Nothing)
+
+-- | Read the entire contents of a 'TBQueue' into a list. This never retries.
+flushTBQueue :: TBQueue a -> STM [a]
+flushTBQueue queue = case queue of
+  TBQueue readSize readCell writeSize writeCell size -> do
+    xs <- readTVar readCell
+    ys <- readTVar writeCell
+    case null xs && null ys of
+      True -> pure []
+      False -> do
+        unless (null xs) (writeTVar readCell [])
+        unless (null ys) (writeTVar writeCell [])
+        writeTVar readSize 0
+        writeTVar writeSize size
+        pure (xs ++ reverse ys)
+
+-- | The next value of a 'TBQueue' without removing it; retry while it is empty.
+peekTBQueue :: TBQueue a -> STM a
+peekTBQueue queue = case queue of
+  TBQueue _ readCell _ writeCell _ -> do
+    xs <- readTVar readCell
+    case xs of
+      value : _ -> pure value
+      [] -> do
+        ys <- readTVar writeCell
+        case ys of
+          [] -> retry
+          _ -> case frontOf "Control.Concurrent.STM.TBQueue.peekTBQueue: empty write list" (reverse ys) of
+            (value, rest) -> do
+              writeTVar writeCell []
+              writeTVar readCell (value : rest)
+              pure value
+
+-- | A version of 'peekTBQueue' that does not retry: 'Nothing' when the queue is
+-- empty.
+tryPeekTBQueue :: TBQueue a -> STM (Maybe a)
+tryPeekTBQueue queue = do
+  found <- tryReadTBQueue queue
+  case found of
+    Nothing -> pure Nothing
+    Just value -> do
+      unGetTBQueue queue value
+      pure found
+
+-- | Put a value back at the front of a 'TBQueue'; retry while the queue is
+-- full.
+unGetTBQueue :: TBQueue a -> a -> STM ()
+unGetTBQueue queue value = case queue of
+  TBQueue readSize readCell writeSize _ _ -> do
+    returned <- readTVar readSize
+    case returned > 0 of
+      True -> writeTVar readSize (returned - 1)
+      False -> do
+        room <- readTVar writeSize
+        case room > 0 of
+          True -> writeTVar writeSize (room - 1)
+          False -> retry
+    xs <- readTVar readCell
+    writeTVar readCell (value : xs)
+
+-- | The number of elements the queue holds right now.
+lengthTBQueue :: TBQueue a -> STM Natural
+lengthTBQueue queue = case queue of
+  TBQueue readSize _ writeSize _ size -> do
+    returned <- readTVar readSize
+    room <- readTVar writeSize
+    pure (size - returned - room)
+
+-- | Whether the 'TBQueue' is empty.
+isEmptyTBQueue :: TBQueue a -> STM Bool
+isEmptyTBQueue queue = case queue of
+  TBQueue _ readCell _ writeCell _ -> do
+    xs <- readTVar readCell
+    case xs of
+      _ : _ -> pure False
+      [] -> do
+        ys <- readTVar writeCell
+        case ys of
+          [] -> pure True
+          _ -> pure False
+
+-- | Whether the 'TBQueue' is full.
+isFullTBQueue :: TBQueue a -> STM Bool
+isFullTBQueue queue = case queue of
+  TBQueue readSize _ writeSize _ _ -> do
+    room <- readTVar writeSize
+    case room > 0 of
+      True -> pure False
+      False -> do
+        returned <- readTVar readSize
+        case returned > 0 of
+          True -> pure False
+          False -> pure True
+
+-- | The maximum number of elements the queue can hold.
+capacityTBQueue :: TBQueue a -> Natural
+capacityTBQueue queue = case queue of
+  TBQueue _ _ _ _ capacity -> capacity

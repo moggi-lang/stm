@@ -1,0 +1,152 @@
+{-# LANGUAGE NoImplicitPrelude #-}
+
+-- | Transactional variables: cells that only a transaction reads and writes.
+--
+-- A 'TVar' may be read in 'IO' with 'readTVarIO' or made outside a transaction
+-- with 'newTVarIO'; everything else happens inside 'atomically', and a
+-- transaction that reads a 'TVar' waits for it when it retries, so a 'TVar' is
+-- what a transaction uses to express "run me when this changes".
+module Control.Concurrent.STM.TVar
+  ( -- * TVars
+    TVar
+  , newTVar
+  , newTVarIO
+  , readTVar
+  , readTVarIO
+  , writeTVar
+  , modifyTVar
+  , modifyTVar'
+  , stateTVar
+  , swapTVar
+  , registerDelay
+  , mkWeakTVar
+  ) where
+
+import Control.Monad (Monad(..))
+import Control.Applicative (pure)
+import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent.MVar (MVar, newMVar, takeMVar, putMVar)
+import Control.Monad.STM (STM, atomically)
+import Data.Bool (Bool(..))
+import Data.Int (Int)
+import Data.List ((++))
+import Data.Maybe (Maybe(..))
+import Data.Num ((+), (-))
+import Data.Ord ((<=))
+import Prelude ((:))
+import System.IO.Unsafe (unsafePerformIO)
+import Moggi.Internal.Base
+import Moggi.Internal.Conc.Sync (TVar, newTVar, newTVarIO, readTVar, readTVarIO, writeTVar)
+import System.IO (IO)
+import System.Mem.Weak (Weak, deRefWeak, mkWeak)
+
+-- | Like 'Data.IORef.modifyIORef' but for 'TVar'.
+--
+-- Moggi is strict, so there is no non-strict form to distinguish: the new value
+-- is evaluated before it reaches the 'TVar', which is what @stm@\'s strict
+-- @modifyTVar'@ does. Both spellings are exported because @stm@ exports both;
+-- here they are the same function.
+modifyTVar :: TVar a -> (a -> a) -> STM ()
+modifyTVar variable f = do
+  x <- readTVar variable
+  writeTVar variable (f x)
+
+-- | Strict version of 'modifyTVar'; see there for why the two coincide.
+modifyTVar' :: TVar a -> (a -> a) -> STM ()
+modifyTVar' variable f = modifyTVar variable f
+
+-- | Like 'modifyTVar'' but the function also answers a side value, which
+-- becomes the result of the transaction.
+stateTVar :: TVar s -> (s -> (a, s)) -> STM a
+stateTVar variable f = do
+  state <- readTVar variable
+  case f state of
+    (answer, next) -> do
+      writeTVar variable next
+      pure answer
+
+-- | Swap the contents of a 'TVar' for a new value, answering the old one.
+swapTVar :: TVar a -> a -> STM a
+swapTVar variable new = do
+  old <- readTVar variable
+  writeTVar variable new
+  pure old
+
+-- | A 'Bool' that becomes 'True' after the given number of microseconds.
+--
+-- One shared timer thread services every delay instead of one thread per
+-- timer. A delay is cancelled when its 'TVar' becomes unreachable, so the queue
+-- must not keep the target alive: it holds a 'Weak' reference, and an entry
+-- whose target has been collected is dropped the next time the timer walks the
+-- queue. That asks the collector about the target from the timer thread, which
+-- PHP cannot answer: the timer is a forked thread with its own heap, a 'TVar'
+-- there is an array rather than an object, and a weak pointer to an array has
+-- an immortal key. A cancelled delay therefore stays queued until it fires,
+-- and firing writes 'True' to a variable nobody holds; the cost is one queue
+-- entry per cancelled delay, not a wrong answer.
+data TimerItem = TimerItem Int (Weak (TVar Bool))
+
+timerQueue :: MVar [TimerItem]
+timerQueue = unsafePerformIO (newMVar [])
+
+timerStarted :: TVar Bool
+timerStarted = unsafePerformIO (newTVarIO False)
+
+timerLock :: MVar ()
+timerLock = unsafePerformIO (newMVar ())
+
+timerStep :: [TimerItem] -> IO [TimerItem]
+timerStep [] = pure []
+timerStep (TimerItem remaining weak : rest) = do
+  target <- deRefWeak weak
+  case target of
+    Nothing -> timerStep rest
+    Just variable -> do
+      let remaining' = remaining - 1000
+      case remaining' <= 0 of
+        True -> do
+          atomically (writeTVar variable True)
+          timerStep rest
+        False -> do
+          rest' <- timerStep rest
+          pure (TimerItem remaining' weak : rest')
+
+timerLoop :: MVar [TimerItem] -> IO ()
+timerLoop queue = do
+  threadDelay 1000
+  items <- takeMVar queue
+  remaining <- timerStep items
+  putMVar queue remaining
+  timerLoop queue
+
+registerDelay :: Int -> IO (TVar Bool)
+registerDelay microseconds = do
+  variable <- newTVarIO False
+  case microseconds <= 0 of
+    True -> do
+      atomically (writeTVar variable True)
+      pure variable
+    False -> do
+      weak <- mkWeak variable variable Nothing
+      queue <- pure timerQueue
+      lock <- pure timerLock
+      startedVar <- pure timerStarted
+      items <- takeMVar queue
+      putMVar queue (items ++ [TimerItem microseconds weak])
+      takeMVar lock
+      started <- readTVarIO startedVar
+      case started of
+        True -> do
+          putMVar lock ()
+          pure ()
+        False -> do
+          atomically (writeTVar startedVar True)
+          putMVar lock ()
+          _ <- forkIO (timerLoop queue)
+          pure ()
+      pure variable
+
+-- | Make a 'Weak' pointer to a 'TVar', with the given finalizer to run when
+-- the 'TVar' is collected.
+mkWeakTVar :: TVar a -> IO () -> IO (Weak (TVar a))
+mkWeakTVar variable finalizer = mkWeak variable variable (Just finalizer)

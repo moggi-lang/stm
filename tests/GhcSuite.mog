@@ -1,0 +1,34 @@
+-- | The regression cases ported from GHC @stm@'s test suite. Each module keeps
+-- one original test's logic; this aggregator runs them in the order GHC's
+-- @testsuite/src/Main.hs@ and @tests/Makefile@ do.
+module GhcSuite (ghcSuite) where
+
+import CloneTChan001 (cloneTChan001Suite)
+import Issue17 (issue17Suite)
+import Issue9 (issue9Suite)
+import Stm046 (stm046Suite)
+import Stm047 (stm047Suite)
+import Stm048 (stm048Suite)
+import Stm054 (stm054Suite)
+import Stm061 (stm061Suite)
+import Stm064 (stm064Suite)
+import Stm065 (stm065Suite)
+import T15136 (t15136Suite)
+import T16707 (t16707Suite)
+import T2411 (t2411Suite)
+
+ghcSuite :: IO ()
+ghcSuite = do
+  cloneTChan001Suite
+  stm046Suite
+  stm047Suite
+  stm048Suite
+  stm054Suite
+  stm061Suite
+  stm064Suite
+  stm065Suite
+  issue9Suite
+  issue17Suite
+  t15136Suite
+  t16707Suite
+  t2411Suite

@@ -1,0 +1,35 @@
+-- The stm package's test entry point.
+--
+-- Each module under `tests/` owns one concern and exports a single `...Suite ::
+-- IO ()`; this file only calls them in order. A case failing stops the run with
+-- `FAIL: ...` and a non-zero exit, so a clean run is `exit 0` and the line
+-- `all stm checks passed`.
+--
+-- The module is named `Suite`, not `Main`: the descriptor's `[test-suite]`
+-- declares `main = Suite`.
+module Suite (main) where
+
+import BasicSuite (basicSuite)
+import ConcurrentSuite (concurrentSuite)
+import GhcSuite (ghcSuite)
+import TArraySuite (tArraySuite)
+import TBQueueSuite (tbQueueSuite)
+import TChanSuite (tChanSuite)
+import TMVarSuite (tmVarSuite)
+import TQueueSuite (tQueueSuite)
+import TSemSuite (tsemSuite)
+import TVarSuite (tVarSuite)
+
+main :: IO ()
+main = do
+  basicSuite
+  tVarSuite
+  tmVarSuite
+  tChanSuite
+  tQueueSuite
+  tbQueueSuite
+  tsemSuite
+  tArraySuite
+  concurrentSuite
+  ghcSuite
+  putStrLn "all stm checks passed"

@@ -1,0 +1,57 @@
+-- | GHC @stm@'s @stm046@: an exception discards the transaction's writes, and
+-- 'catchSTM' commits only the handler's writes.
+module Stm046 (stm046Suite) where
+
+import Control.Concurrent.STM
+import Control.Exception (ErrorCall(..), SomeException, try)
+import Support (expect)
+import System.Exit (die)
+
+inittvars :: STM (TVar String, TVar String)
+inittvars = do
+  v1 <- newTVar "Hello "
+  v2 <- newTVar "world\n"
+  pure (v1, v2)
+
+stmops :: TVar String -> TVar String -> STM String
+stmops v1 v2 = do
+  s1 <- readTVar v1
+  s2 <- readTVar v2
+  pure (s1 <> s2)
+
+stmupdates :: TVar String -> TVar String -> STM ()
+stmupdates v1 v2 = do
+  writeTVar v1 "About to throw exception"
+  throwSTM (ErrorCall "Exn holding string")
+
+internalexnHandler :: TVar String -> SomeException -> STM ()
+internalexnHandler v1 _ = writeTVar v1 "Reached handler "
+
+internalexn2Handler :: TVar String -> SomeException -> STM ()
+internalexn2Handler v1 _ = writeTVar v1 "Reached handler2 "
+
+internalexn :: TVar String -> TVar String -> STM ()
+internalexn v1 v2 = catchSTM (do
+  writeTVar v1 "About to throw exception"
+  throwSTM (ErrorCall "Exn holding string")) (internalexnHandler v1)
+
+internalexn2 :: TVar String -> TVar String -> STM ()
+internalexn2 v1 v2 = catchSTM (writeTVar v1 "Hello ") (internalexn2Handler v1)
+
+stm046Suite :: IO ()
+stm046Suite = do
+  (sv1, sv2) <- atomically inittvars
+  initial <- atomically (stmops sv1 sv2)
+  expect "stm046: initial contents" initial "Hello world\n"
+  outcome <- try (atomically (stmupdates sv1 sv2))
+  case outcome of
+    Left (ErrorCall _) -> pure ()
+    Right () -> die "FAIL: stm046: the transaction did not raise ErrorCall"
+  afterAbandon <- atomically (stmops sv1 sv2)
+  expect "stm046: an exception abandons the transaction's writes" afterAbandon "Hello world\n"
+  atomically (internalexn sv1 sv2)
+  afterHandler <- atomically (stmops sv1 sv2)
+  expect "stm046: catchSTM commits the handler's write" afterHandler "Reached handler world\n"
+  atomically (internalexn2 sv1 sv2)
+  afterNoException <- atomically (stmops sv1 sv2)
+  expect "stm046: catchSTM commits a body that does not throw" afterNoException "Hello world\n"
