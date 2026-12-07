@@ -30,7 +30,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 -----------------------------------------------------------------------------
 
-The Moggi array library contains code derived from the Haskell
+The Moggi stm library contains code derived from the Haskell
 stm package. The original code has been modified and adapted
 for the Moggi programming language, including its intrinsic types,
 foreign-function interfaces, and backend integration.
